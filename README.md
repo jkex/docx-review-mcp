@@ -2,7 +2,7 @@
 
 A lossless `.docx` Track Changes and Word Comments toolkit written in [Blood](https://github.com/anomalyco/blood) (`v0.0.25`). It pairs a local `stdio` Model Context Protocol (MCP) server for AI-assisted Word document review with a native desktop Track Changes diff viewer.
 
-Every write operation preserves untouched ZIP entries byte-for-byte, patches `word/document.xml` and comment parts via exact byte-span splicing, and refuses to overwrite input files or cross protected structures such as Zotero citations, complex fields, bookmarks, drawings, equations, or existing revisions.
+Every write operation preserves the compressed payload and compression method of each untouched ZIP entry, patches `word/document.xml` and comment parts via exact byte-span splicing, and refuses to overwrite input files or cross protected structures such as Zotero citations, complex fields, bookmarks, drawings, equations, or existing revisions.
 
 ## Repository Layout
 
@@ -20,7 +20,7 @@ Every write operation preserves untouched ZIP entries byte-for-byte, patches `wo
 
 ## Prerequisites
 
-- **Blood `v0.0.25`** on `PATH`:
+- Install [Blood v0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25). Linux builds require Clang 16 or newer. Add Blood to `PATH`:
   ```sh
   export PATH="$HOME/.blood/bin:$PATH"
   blood --version
@@ -34,6 +34,7 @@ Every write operation preserves untouched ZIP entries byte-for-byte, patches `wo
 
 ```sh
 cd mcp
+blood pkg fetch
 blood build -o docx-mcp
 blood check && blood lint
 blood test
@@ -46,6 +47,7 @@ node --test test_stdio_mcp.mjs
 
 ```sh
 cd ui
+blood pkg fetch
 blood test
 blood check && blood lint
 blood build -o docx-ui

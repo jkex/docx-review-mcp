@@ -1732,6 +1732,57 @@ fn allocate_para_id(mut used: Set<str>, mut next_num: u64) -> str fails { Commen
 
 // --- Public API ---
 
+pub fn has_comment_content_type(xml_bytes: [u8], part_path: str, extended: bool) -> bool fails { CommentError } {
+    let tokens = scan_all_tokens(xml_bytes, "[Content_Types].xml")?
+    let part_name = "/$part_path"
+    let mime = if extended { COMMENTS_EXT_CONTENT_TYPE } else { COMMENTS_CONTENT_TYPE }
+    for token in tokens {
+        if token.kind is .StartTag || token.kind is .EmptyTag {
+            let name = qname_str(token, xml_bytes)
+            if (name == "Override" || name.ends_with(":Override")) &&
+                (attr_q(token, xml_bytes, "PartName") ?? "") == part_name &&
+                (attr_q(token, xml_bytes, "ContentType") ?? "") == mime {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Validate the linked comment stories against the main document.
+pub fn validate_comment_parts(doc_xml: [u8], comments_xml: [u8], extended_xml: [u8]) -> u64 fails { CommentError } {
+    let comments = parse_comments_xml(comments_xml)?
+    let extended = parse_comments_ext_xml(extended_xml)?
+    let doc = parse_doc_for_comments(doc_xml)?
+    let ids: Vec<str> = []
+    let para_ids: Vec<str> = []
+    for c in comments.comments {
+        if c.id_norm.is_empty() || ids.contains(c.id_norm) {
+            fail make_err("invalid_comment_id", "missing or duplicate comment ID: ${c.id}")
+        }
+        ids.push(c.id_norm.clone())
+        if !c.para_id_upper.is_empty() { para_ids.push(c.para_id_upper.clone()) }
+    }
+    for ref in doc.comment_refs {
+        if !ids.contains(ref.id_norm) {
+            fail make_err("dangling_comment_reference", "comment reference has no comment: ${ref.id_norm}")
+        }
+    }
+    for anchor in doc.anchors {
+        if !ids.contains(anchor.id_norm) {
+            fail make_err("dangling_comment_reference", "comment anchor has no comment: ${anchor.id_norm}")
+        }
+    }
+    for entry in extended.entries {
+        if !para_ids.contains(entry.para_id_upper) ||
+            (!entry.para_id_parent_upper.is_empty() &&
+                (entry.para_id_parent_upper == entry.para_id_upper || !para_ids.contains(entry.para_id_parent_upper))) {
+            fail make_err("invalid_comment_thread", "invalid comment paragraph or parent: ${entry.para_id_upper}")
+        }
+    }
+    ids.len()
+}
+
 /// Read all comments from `word/comments.xml`, resolving threading/done status via
 /// `word/commentsExtended.xml` and paragraph index / anchor text via `word/document.xml`.
 pub fn read_comments(

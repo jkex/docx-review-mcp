@@ -6,7 +6,7 @@ See [`../docs/OOXML_INVARIANTS.md`](../docs/OOXML_INVARIANTS.md) for the full se
 
 ## Prerequisites
 
-- **Blood `v0.0.25`** on `PATH`:
+- Install [Blood v0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25). Linux builds require Clang 16 or newer. Add Blood to `PATH`:
   ```sh
   export PATH="$HOME/.blood/bin:$PATH"
   blood --version
@@ -19,6 +19,9 @@ Run all commands from the `mcp/` directory:
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
+
+# Fetch the locked dependencies
+blood pkg fetch
 
 # Build the native MCP binary
 blood build -o docx-mcp
@@ -70,7 +73,7 @@ Example JSON configuration:
 | `docx_edit_comment` | Replace text or delete an existing Word comment owned by `author` in a copy of a `.docx` file. | `path`, `output_path`, `comment_id`, `author` (strings, required); `action` (`"replace"` \| `"delete"`, required); `new_text` (string, optional, required for `"replace"`). |
 | `docx_list_changes` | List open top-level Word Track Changes (pairing adjacent `w:del`/`w:ins` into `replace` entries) with `change_id`, `author`, `date`, `before`, and `after` text. | `path` (string, required): Input `.docx` path. |
 | `docx_update_change` | Replace the `after` text or revert an existing Word Track Change owned by `author` in a copy of a `.docx` file. | `path`, `output_path`, `change_id`, `author` (strings, required); `action` (`"replace"` \| `"revert"`, required); `new_after` (string, optional; empty string converts a replace into a delete). |
-| `docx_read_feedback` | Summarize comment threads, user comments, open Track Changes, and (when `previous_path` is provided) dispositions of prior Track Changes (`pending`, `accepted`, `rejected`, `modified`). | `path` (string, required); `previous_path` (string, optional); `agent_author` (string, optional). |
+| `docx_read_feedback` | Summarize comment threads, user comments, open Track Changes, and (when `previous_path` is provided) dispositions of prior Track Changes (`pending`, `accepted`, `rejected`, `modified`, `unknown`). | `path` (string, required); `previous_path` (string, optional); `agent_author` (string, optional). |
 
 ## Word Review and Feedback Workflow
 
@@ -95,14 +98,14 @@ A typical multi-round review loop using synthetic paths:
        "agent_author": "AI Reviewer"
      }
      ```
-   - Inspect `comment_threads`, `user_comments`, `open_changes`, and `dispositions` (`pending`, `accepted`, `rejected`, `modified`).
+   - Inspect `agent_comment_threads`, `user_comments`, `open_agent_changes`, `open_user_changes`, and `previous_change_dispositions` (`pending`, `accepted`, `rejected`, `modified`, `unknown`).
    - Use `docx_update_change` to adjust or revert open changes owned by `"AI Reviewer"`, `docx_edit_comment` to update or remove owned comments, and `docx_add_comments` (with `reply_to_comment_id`) to reply to threads.
    - Write to `manuscript-r2.docx` and verify with `docx_validate`.
 
 ## Safety Model and Error Handling
 
 - **Non-destructive writes:** Every mutating tool requires `output_path` to differ from `path` and uses exclusive file creation so existing files are never silently overwritten (`overwrite_refused`).
-- **Byte-span splicing:** Only the targeted XML spans are rewritten; all untouched ZIP entries are verified and copied byte-for-byte verbatim.
+- **Byte-span splicing:** Only the targeted XML spans are rewritten; the compressed payload and method of each untouched ZIP entry are preserved. ZIP metadata such as timestamps, extra fields, and entry comments may change.
 - **Pre- and post-patch validation:** Outputs are validated before being finalized (`post_patch_validation_failed`).
 - **Structured error codes:** Invalid or unsafe requests fail cleanly with descriptive codes including:
   - `overwrite_refused` — `output_path` matches `path` or already exists.

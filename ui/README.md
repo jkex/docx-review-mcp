@@ -23,7 +23,7 @@ See [`../docs/OOXML_INVARIANTS.md`](../docs/OOXML_INVARIANTS.md) for the OOXML p
 
 ## Prerequisites
 
-- **Blood `v0.0.25`** on `PATH`:
+- Install [Blood v0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25). Linux builds require Clang 16 or newer. Add Blood to `PATH`:
   ```sh
   export PATH="$HOME/.blood/bin:$PATH"
   blood --version
@@ -36,8 +36,7 @@ Run all commands from the `ui/` directory:
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
 
-# Lock/fetch dependencies (first run, if needed)
-blood pkg lock
+# Fetch the locked dependencies
 blood pkg fetch
 
 # Run headless extraction and UI interaction tests

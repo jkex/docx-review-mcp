@@ -64,6 +64,7 @@ pub struct FeedbackReport {
     pub agent_comment_threads: Vec<CommentThread>
     pub user_comments: Vec<docx_mcp.comments.CommentInfo>
     pub open_agent_changes: Vec<docx_mcp.revisions.TrackedChangeInfo>
+    pub open_user_changes: Vec<docx_mcp.revisions.TrackedChangeInfo>
     pub previous_change_dispositions: Vec<docx_mcp.revisions.ChangeDisposition>
 }
 
@@ -829,6 +830,9 @@ pub fn add_comments_file(
         opts,
     )?
     let (out_bytes, untouched) = rebuild_docx_with_replacements(move archive, replacements)?
+    let _ = check_written_comments(out_bytes.view_of()) catch { e =>
+        fail make_err("post_patch_validation_failed", "${e.code}: ${e.message}")
+    }
     write_new_file(output_path, out_bytes.view_of())?
     CommentsWriteResult {
         output_path: output_path.clone(),
@@ -921,6 +925,9 @@ pub fn edit_comment_file(
         }
     }
     let (out_bytes, untouched) = rebuild_docx_with_replacements(move archive, replacements)?
+    let _ = check_written_comments(out_bytes.view_of()) catch { e =>
+        fail make_err("post_patch_validation_failed", "${e.code}: ${e.message}")
+    }
     write_new_file(output_path, out_bytes.view_of())?
     CommentsWriteResult {
         output_path: output_path.clone(),
@@ -1102,9 +1109,12 @@ pub fn read_feedback_file(
     }
 
     let open_agent_changes: Vec<docx_mcp.revisions.TrackedChangeInfo> = []
+    let open_user_changes: Vec<docx_mcp.revisions.TrackedChangeInfo> = []
     for i in 0..open_changes.len() {
         if eff_author.is_empty() || open_changes[i].author == eff_author {
             open_agent_changes.push(open_changes[i].clone())
+        } else {
+            open_user_changes.push(open_changes[i].clone())
         }
     }
 
@@ -1127,8 +1137,60 @@ pub fn read_feedback_file(
         agent_comment_threads,
         user_comments,
         open_agent_changes,
+        open_user_changes,
         previous_change_dispositions,
     }
+}
+
+fn validate_comment_archive(archive: zip.Archive, doc_path: str, doc_xml: [u8], opts: zip.Options) -> u64 fails { IoError } {
+    let parts = read_comments_parts(archive, doc_path, opts)?
+    let rel_types: Vec<str> = [COMMENTS_REL_TYPE, COMMENTS_EXT_REL_TYPE, COMMENTS_IDS_REL_TYPE, COMMENTS_EXTENSIBLE_REL_TYPE]
+    let defaults: Vec<str> = ["word/comments.xml", "word/commentsExtended.xml", "word/commentsIds.xml", "word/commentsExtensible.xml"]
+    for i in 0..rel_types.len() {
+        let target = resolve_optional_rel_path(archive, doc_path, rel_types[i], opts)
+        if target is .Some(path) {
+            if archive.find(path).is_none() {
+                fail make_err("missing_comment_part", "comment relationship points to a missing part: $path")
+            }
+        } else if archive.find(defaults[i]).is_some() {
+            fail make_err("missing_comment_relationship", "comment part has no relationship: ${defaults[i]}")
+        }
+    }
+    if parts.comments_exists || parts.comments_ext_exists {
+        let types = archive.bytes("[Content_Types].xml", opts) catch { e =>
+            fail make_err("missing_content_types", fmt_zip_err(e))
+        }
+        let paths: Vec<str> = [parts.comments_path.clone(), parts.comments_ext_path.clone()]
+        let present: Vec<bool> = [parts.comments_exists, parts.comments_ext_exists]
+        for i in 0..paths.len() {
+            if !present[i] { continue }
+            let declared = docx_mcp.comments.has_comment_content_type(types.view_of(), paths[i], i == 1) catch { e =>
+                fail make_err(e.code, e.message)
+            }
+            if !declared {
+                fail make_err("missing_comment_content_type", "missing comment content type for ${paths[i]}")
+            }
+        }
+    }
+    if (parts.comments_exists && parts.comments_xml.len() == 0) ||
+        (parts.comments_ext_exists && parts.comments_ext_xml.len() == 0) {
+        fail make_err("malformed_xml", "comment XML part is empty")
+    }
+    docx_mcp.comments.validate_comment_parts(doc_xml, parts.comments_xml.view_of(), parts.comments_ext_xml.view_of()) catch { e =>
+        fail make_err(e.code, e.message)
+    }
+}
+
+fn check_written_comments(bytes: [u8]) -> u64 fails { IoError } {
+    let opts = zip.Options.default()
+    let archive = zip.Archive.from_bytes_with(bytes, opts) catch { e =>
+        fail make_err("invalid_zip", fmt_zip_err(e))
+    }
+    let path = resolve_main_document_path(archive, opts)?
+    let document = archive.bytes(path, opts) catch { e =>
+        fail make_err("missing_document_xml", fmt_zip_err(e))
+    }
+    validate_comment_archive(archive, path, document.view_of(), opts)?
 }
 
 /// Validate a `.docx` file's ZIP container, CRC-32/sizes of every entry, required OPC parts,
@@ -1274,6 +1336,8 @@ pub fn validate_docx_bytes(bytes: [u8]) -> DocxValidationReport {
         }
     }
 
+    let comment_result: Result<u64, IoError> = try { validate_comment_archive(archive, doc_path, doc_bytes.view_of(), opts)? }
+    if comment_result is .Err(e) { errors.push("${e.code}: ${e.message}") }
     let doc_report = docx_mcp.ooxml.validate_document(doc_bytes.view_of())
     for i in 0..doc_report.errors.len() {
         errors.push(doc_report.errors[i].clone())

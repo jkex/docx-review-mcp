@@ -454,3 +454,30 @@ test "compare_change_dispositions excludes pending insertion text from acceptanc
     assert disps[0].change_id == "1" && disps[0].status == "rejected"
     assert disps[1].change_id == "2" && disps[1].status == "pending"
 }
+
+test "dispositions use the edit position even when common text repeats elsewhere" {
+    let prev = rev_wrap(r#"<w:p><w:r><w:t>Both are visible and </w:t></w:r><w:del w:id="1" w:author="Agent"><w:r><w:delText>is</w:delText></w:r></w:del><w:ins w:id="2" w:author="Agent"><w:r><w:t>are</w:t></w:r></w:ins><w:r><w:t> in this set.</w:t></w:r></w:p><w:p><w:del w:id="3" w:author="Agent"><w:r><w:delText>Very </w:delText></w:r></w:del><w:r><w:t>Fast.</w:t></w:r></w:p><w:p><w:ins w:id="4" w:author="Agent"><w:r><w:t>Very </w:t></w:r></w:ins><w:r><w:t>Slow.</w:t></w:r></w:p><w:p><w:r><w:t>Very nearby.</w:t></w:r></w:p>"#)
+    let cur = rev_wrap(r#"<w:p><w:r><w:t>Both are visible and are in this set.</w:t></w:r></w:p><w:p><w:r><w:t>Fast.</w:t></w:r></w:p><w:p><w:r><w:t>Slow.</w:t></w:r></w:p><w:p><w:r><w:t>Very nearby.</w:t></w:r></w:p>"#)
+    let changes = docx_mcp.revisions.compare_change_dispositions(std.bytes.of_str(prev).view_of(), std.bytes.of_str(cur).view_of(), "Agent")?
+    assert changes.len() == 3
+    assert changes[0].status == "accepted"
+    assert changes[1].status == "accepted"
+    assert changes[2].status == "rejected"
+}
+
+test "modified IDs are reserved before matching renumbered content" {
+    let prev = rev_wrap(r#"<w:p><w:r><w:t>First</w:t></w:r><w:ins w:id="1" w:author="Agent"><w:r><w:t>alpha</w:t></w:r></w:ins></w:p><w:p><w:r><w:t>Second</w:t></w:r><w:ins w:id="2" w:author="Agent"><w:r><w:t>beta</w:t></w:r></w:ins></w:p>"#)
+    let cur = rev_wrap(r#"<w:p><w:r><w:t>First</w:t></w:r></w:p><w:p><w:r><w:t>Second</w:t></w:r><w:ins w:id="2" w:author="Agent"><w:r><w:t>alpha</w:t></w:r></w:ins></w:p>"#)
+    let changes = docx_mcp.revisions.compare_change_dispositions(std.bytes.of_str(prev).view_of(), std.bytes.of_str(cur).view_of(), "Agent")?
+    assert changes.len() == 2
+    assert changes[0].status == "rejected"
+    assert changes[1].status == "modified"
+}
+
+test "list_changes reports a human deletion nested in an agent insertion" {
+    let doc = rev_wrap(r#"<w:p><w:ins w:id="1" w:author="Agent"><w:r><w:t>alpha </w:t></w:r><w:del w:id="2" w:author="Human"><w:r><w:delText>beta</w:delText></w:r></w:del><w:r><w:t>gamma</w:t></w:r></w:ins></w:p>"#)
+    let changes = docx_mcp.revisions.list_changes(std.bytes.of_str(doc).view_of())?
+    assert changes.len() == 2
+    assert changes[0].after == "alpha gamma"
+    assert changes[1].author == "Human" && changes[1].before == "beta"
+}

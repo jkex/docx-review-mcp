@@ -106,6 +106,7 @@ function buildRichFixtureBuffer() {
   zip.addFile('_rels/.rels', Buffer.from(rootRels, 'utf8'));
   zip.addFile('word/styles.xml', Buffer.from(stylesXml, 'utf8'));
   zip.addFile('docProps/custom.xml', Buffer.from(customPropsXml, 'utf8'));
+  zip.getEntry('docProps/custom.xml').header.method = 0; // STORE alongside DEFLATE fixtures
   zip.addFile('word/document.xml', Buffer.from(docXml, 'utf8'));
 
   return zip.toBuffer();
@@ -183,10 +184,14 @@ function createMcpClient(binaryPath) {
       child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method, params })}\n`);
     },
     async close() {
-      if (!closed) {
-        child.stdin.end();
+      if (closed) return exitPromise;
+      const killTimer = setTimeout(() => child.kill('SIGKILL'), 1000);
+      child.stdin.end();
+      try {
+        return await exitPromise;
+      } finally {
+        clearTimeout(killTimer);
       }
-      return exitPromise;
     },
   };
 }
@@ -220,6 +225,7 @@ test('docx-mcp stdio end-to-end lifecycle, patching, preservation, validation, a
       clientInfo: { name: 'test-stdio-mcp', version: '1.0.0' },
     });
     assert.equal(init.serverInfo.name, 'docx-mcp');
+    assert.equal(init.serverInfo.version, '0.1.0');
     assert.ok(init.capabilities?.tools, 'server should advertise tools capability');
     assert.ok(typeof init.instructions === 'string' && init.instructions.trim().length > 0, 'server should return non-empty instructions');
 
@@ -333,8 +339,12 @@ test('docx-mcp stdio end-to-end lifecycle, patching, preservation, validation, a
     const beforeZip = new AdmZip(inputPath);
     const afterZip = new AdmZip(outputPath);
 
-    // Untouched ZIP entries must be byte-for-byte identical
+    // Compare the raw ZIP payload as well as the uncompressed data.
     for (const entryName of ['[Content_Types].xml', '_rels/.rels', 'word/styles.xml', 'docProps/custom.xml']) {
+      const originalEntry = beforeZip.getEntry(entryName);
+      const outputEntry = afterZip.getEntry(entryName);
+      assert.equal(outputEntry.header.method, originalEntry.header.method, entryName);
+      assert.deepEqual(outputEntry.getCompressedData(), originalEntry.getCompressedData(), entryName);
       assert.deepEqual(
         afterZip.readFile(entryName),
         beforeZip.readFile(entryName),
@@ -537,7 +547,11 @@ test('docx-mcp stdio end-to-end lifecycle, patching, preservation, validation, a
     const exit = await client.close();
     assert.equal(exit.code, 0, `Expected exit code 0, stderr was: ${exit.stderr}`);
   } finally {
-    rmSync(workDir, { recursive: true, force: true });
+    try {
+      await client.close();
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
   }
 });
 
@@ -616,6 +630,31 @@ test('docx-mcp comments, revisions update/revert, and feedback round-trip', asyn
     });
     assert.ok(init.instructions?.includes('docx_read_feedback'));
     client.notify('notifications/initialized', {});
+
+    const brokenPath = path.join(workDir, 'broken-comments.docx');
+    const broken = new AdmZip(basePath);
+    broken.updateFile('word/comments.xml', Buffer.from('<w:comments'));
+    writeFileSync(brokenPath, broken.toBuffer());
+    const brokenReport = parseToolJson(await client.request('tools/call', {
+      name: 'docx_validate',
+      arguments: { path: brokenPath },
+    }));
+    assert.equal(brokenReport.valid, false);
+    assert.ok(brokenReport.errors.some((error) => error.includes('comment')));
+
+    const nestedPath = path.join(workDir, 'nested-edits.docx');
+    const nested = new AdmZip(basePath);
+    const nestedParagraph = '<w:p><w:ins w:id="101" w:author="Copilot"><w:r><w:t>Keep </w:t></w:r>'
+      + '<w:del w:id="102" w:author="Human"><w:r><w:delText>remove</w:delText></w:r></w:del></w:ins></w:p>';
+    const nestedXml = nested.readAsText('word/document.xml').replace('</w:body>', nestedParagraph + '</w:body>');
+    nested.updateFile('word/document.xml', Buffer.from(nestedXml));
+    writeFileSync(nestedPath, nested.toBuffer());
+    const nestedFeedback = parseToolJson(await client.request('tools/call', {
+      name: 'docx_read_feedback',
+      arguments: { path: nestedPath, agent_author: 'Copilot' },
+    }));
+    assert.equal(nestedFeedback.open_agent_changes.find((change) => change.change_id === '101').after, 'Keep ');
+    assert.equal(nestedFeedback.open_user_changes.find((change) => change.change_id === '102').before, 'remove');
 
     // 1. Add an anchored comment + a threaded reply to comment 1
     const addRes = parseToolJson(await client.request('tools/call', {
@@ -843,6 +882,10 @@ test('docx-mcp comments, revisions update/revert, and feedback round-trip', asyn
     const exit = await client.close();
     assert.equal(exit.code, 0, `Expected exit code 0, stderr was: ${exit.stderr}`);
   } finally {
-    rmSync(workDir, { recursive: true, force: true });
+    try {
+      await client.close();
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
   }
 });
