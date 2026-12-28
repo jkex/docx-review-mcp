@@ -1,6 +1,6 @@
 # DOCX Review MCP
 
-A lossless `.docx` Track Changes and Word Comments toolkit written in Blood (`v0.0.25`). It pairs a local `stdio` Model Context Protocol (MCP) server for AI-assisted Word document review with a native desktop Track Changes diff viewer.
+A lossless `.docx` Track Changes and Word Comments toolkit written in [Blood](https://github.com/anomalyco/blood) (`v0.0.25`). It pairs a local `stdio` Model Context Protocol (MCP) server for AI-assisted Word document review with a native desktop Track Changes diff viewer.
 
 Every write operation preserves untouched ZIP entries byte-for-byte, patches `word/document.xml` and comment parts via exact byte-span splicing, and refuses to overwrite input files or cross protected structures such as Zotero citations, complex fields, bookmarks, drawings, equations, or existing revisions.
 
