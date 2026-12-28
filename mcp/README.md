@@ -40,7 +40,7 @@ node --test test_stdio_mcp.mjs
 
 Register the compiled binary as a local `stdio` MCP server in your MCP client:
 
-- **Command:** `/path/to/docx-editor/mcp/docx-mcp`
+- **Command:** `/path/to/docx-review-mcp/mcp/docx-mcp`
 - **Transport:** `stdio`
 - **Args:** *(none)*
 
@@ -50,7 +50,7 @@ Example JSON configuration:
 {
   "mcpServers": {
     "docx-mcp": {
-      "command": "/path/to/docx-editor/mcp/docx-mcp",
+      "command": "/path/to/docx-review-mcp/mcp/docx-mcp",
       "args": []
     }
   }

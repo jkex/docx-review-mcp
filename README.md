@@ -1,4 +1,4 @@
-# DOCX Editor
+# DOCX Review MCP
 
 A lossless `.docx` Track Changes and Word Comments toolkit written in Blood (`v0.0.25`). It pairs a local `stdio` Model Context Protocol (MCP) server for AI-assisted Word document review with a native desktop Track Changes diff viewer.
 
@@ -59,7 +59,7 @@ blood build -o docx-ui
 
 Register the built `mcp/docx-mcp` binary as a local `stdio` MCP server in any MCP-compatible client:
 
-- **Command:** `/path/to/docx-editor/mcp/docx-mcp`
+- **Command:** `/path/to/docx-review-mcp/mcp/docx-mcp`
 - **Transport:** `stdio`
 - **Args:** *(none)*
 
@@ -69,7 +69,7 @@ Example client configuration:
 {
   "mcpServers": {
     "docx-mcp": {
-      "command": "/path/to/docx-editor/mcp/docx-mcp",
+      "command": "/path/to/docx-review-mcp/mcp/docx-mcp",
       "args": []
     }
   }
