@@ -262,15 +262,49 @@ fn scan_all_tokens(xml_bytes: [u8], label: str) -> Vec<xml.Token> fails { Commen
     scanner.push(xml_bytes)
     scanner.finish()
     let tokens: Vec<xml.Token> = []
+    let tags: Vec<str> = []
+    let root_seen = false
     while true {
         let step = scanner.next() catch { e => fail make_err("malformed_xml", "$label: ${fmt_xml_err(e)}") }
         match step {
-            .Token { token } => tokens.push(token),
+            .Token { token } => {
+                match token.kind {
+                    .StartTag | .EmptyTag => {
+                        if tags.len() == 0 {
+                            if root_seen { fail make_err("malformed_xml", "$label: multiple root elements") }
+                            root_seen = true
+                        }
+                        if token.kind is .StartTag { tags.push(qname_str(token, xml_bytes)) }
+                    }
+                    .EndTag => {
+                        let name = qname_str(token, xml_bytes)
+                        if tags.len() == 0 || tags[tags.len() - 1] != name {
+                            fail make_err("malformed_xml", "$label: unexpected closing tag </$name>")
+                        }
+                        let _ = tags.pop() catch { _ => fail make_err("malformed_xml", "$label: unexpected closing tag") }
+                    }
+                    .Text | .Cdata => {
+                        if tags.len() == 0 && !std.text.from_utf8_lossy(token.content(xml_bytes)).trim().is_empty() {
+                            fail make_err("malformed_xml", "$label: text outside the root element")
+                        }
+                    }
+                    .Comment | .Pi | .Declaration => ()
+                }
+                tokens.push(token)
+            }
             .NeedMore => fail make_err("malformed_xml", "$label: Unexpected NeedMore after Scanner.finish()"),
             .Eof => break,
         }
     }
+    if !root_seen || tags.len() != 0 {
+        fail make_err("malformed_xml", "$label: missing or unclosed root element")
+    }
     tokens
+}
+
+pub fn validate_comment_xml(xml_bytes: [u8], part_path: str) -> u64 fails { CommentError } {
+    let tokens = scan_all_tokens(xml_bytes, part_path)?
+    tokens.len()
 }
 
 fn has_xmlns_decl(tok: xml.Token, buf: [u8]) -> bool {
@@ -1734,19 +1768,24 @@ fn allocate_para_id(mut used: Set<str>, mut next_num: u64) -> str fails { Commen
 
 pub fn has_comment_content_type(xml_bytes: [u8], part_path: str, extended: bool) -> bool fails { CommentError } {
     let tokens = scan_all_tokens(xml_bytes, "[Content_Types].xml")?
-    let part_name = "/$part_path"
+    let part_name = to_upper_ascii("/$part_path")
     let mime = if extended { COMMENTS_EXT_CONTENT_TYPE } else { COMMENTS_CONTENT_TYPE }
+    let has_default = false
     for token in tokens {
         if token.kind is .StartTag || token.kind is .EmptyTag {
             let name = qname_str(token, xml_bytes)
+            let declared_mime = attr_q(token, xml_bytes, "ContentType") ?? ""
             if (name == "Override" || name.ends_with(":Override")) &&
-                (attr_q(token, xml_bytes, "PartName") ?? "") == part_name &&
-                (attr_q(token, xml_bytes, "ContentType") ?? "") == mime {
-                return true
+                to_upper_ascii(attr_q(token, xml_bytes, "PartName") ?? "") == part_name {
+                return declared_mime == mime
+            }
+            if (name == "Default" || name.ends_with(":Default")) && declared_mime == mime {
+                let ext = to_upper_ascii(attr_q(token, xml_bytes, "Extension") ?? "")
+                if !ext.is_empty() && part_name.ends_with(".$ext") { has_default = true }
             }
         }
     }
-    false
+    has_default
 }
 
 /// Validate the linked comment stories against the main document.
@@ -1757,8 +1796,10 @@ pub fn validate_comment_parts(doc_xml: [u8], comments_xml: [u8], extended_xml: [
     let ids: Vec<str> = []
     let para_ids: Vec<str> = []
     for c in comments.comments {
-        if c.id_norm.is_empty() || ids.contains(c.id_norm) {
-            fail make_err("invalid_comment_id", "missing or duplicate comment ID: ${c.id}")
+        let id = c.id_norm
+        let digits = if id.starts_with("-") { id[1..id.len()] } else { id }
+        if !is_decimal_digits(digits) || ids.contains(id) {
+            fail make_err("invalid_comment_id", "invalid or duplicate comment ID: ${c.id}")
         }
         ids.push(c.id_norm.clone())
         if !c.para_id_upper.is_empty() { para_ids.push(c.para_id_upper.clone()) }

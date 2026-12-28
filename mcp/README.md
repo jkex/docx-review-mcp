@@ -99,6 +99,7 @@ A typical multi-round review loop using synthetic paths:
      }
      ```
    - Inspect `agent_comment_threads`, `user_comments`, `open_agent_changes`, `open_user_changes`, and `previous_change_dispositions` (`pending`, `accepted`, `rejected`, `modified`, `unknown`).
+   - Treat `unknown` as a request for manual review. A rewritten paragraph or a removed change inside an open parent revision can leave too little evidence to infer the outcome.
    - Use `docx_update_change` to adjust or revert open changes owned by `"AI Reviewer"`, `docx_edit_comment` to update or remove owned comments, and `docx_add_comments` (with `reply_to_comment_id`) to reply to threads.
    - Write to `manuscript-r2.docx` and verify with `docx_validate`.
 
@@ -107,6 +108,7 @@ A typical multi-round review loop using synthetic paths:
 - **Non-destructive writes:** Every mutating tool requires `output_path` to differ from `path` and uses exclusive file creation so existing files are never silently overwritten (`overwrite_refused`).
 - **Byte-span splicing:** Only the targeted XML spans are rewritten; the compressed payload and method of each untouched ZIP entry are preserved. ZIP metadata such as timestamps, extra fields, and entry comments may change.
 - **Pre- and post-patch validation:** Outputs are validated before being finalized (`post_patch_validation_failed`).
+- **Comment validation:** Comment writes check the input comment parts, references, and relationships before patching. Invalid input is reported as an input error.
 - **Structured error codes:** Invalid or unsafe requests fail cleanly with descriptive codes including:
   - `overwrite_refused` — `output_path` matches `path` or already exists.
   - `barrier_crossing` / `contains_protected_content` — Edit or anchor crosses a protected inline barrier (Zotero field, bookmark, comment range, existing revision, drawing, math, `w:customXml`, or `w:rPrChange`).

@@ -808,6 +808,9 @@ pub fn add_comments_file(
         fail make_err("missing_document_xml", "failed to extract $doc_path: ${fmt_zip_err(e)}")
     }
     let parts = read_comments_parts(archive, doc_path, opts)?
+    let _ = validate_comment_archive(archive, doc_path, doc_xml.view_of(), opts) catch { e =>
+        fail make_err(e.code, "input comment parts: ${e.message}")
+    }
     let patched = docx_mcp.comments.add_comments(
         doc_xml.view_of(),
         parts.comments_xml.view_of(),
@@ -868,6 +871,9 @@ pub fn edit_comment_file(
         fail make_err("missing_document_xml", "failed to extract $doc_path: ${fmt_zip_err(e)}")
     }
     let parts = read_comments_parts(archive, doc_path, opts)?
+    let _ = validate_comment_archive(archive, doc_path, doc_xml.view_of(), opts) catch { e =>
+        fail make_err(e.code, "input comment parts: ${e.message}")
+    }
     let patched = docx_mcp.comments.edit_comment(
         doc_xml.view_of(),
         parts.comments_xml.view_of(),
@@ -1151,6 +1157,14 @@ fn validate_comment_archive(archive: zip.Archive, doc_path: str, doc_xml: [u8], 
         if target is .Some(path) {
             if archive.find(path).is_none() {
                 fail make_err("missing_comment_part", "comment relationship points to a missing part: $path")
+            }
+            if i >= 2 {
+                let data = archive.bytes(path, opts) catch { e =>
+                    fail make_err("invalid_zip", "failed to extract $path: ${fmt_zip_err(e)}")
+                }
+                let _ = docx_mcp.comments.validate_comment_xml(data.view_of(), path) catch { e =>
+                    fail make_err(e.code, e.message)
+                }
             }
         } else if archive.find(defaults[i]).is_some() {
             fail make_err("missing_comment_relationship", "comment part has no relationship: ${defaults[i]}")

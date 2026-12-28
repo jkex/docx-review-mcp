@@ -632,15 +632,78 @@ test('docx-mcp comments, revisions update/revert, and feedback round-trip', asyn
     client.notify('notifications/initialized', {});
 
     const brokenPath = path.join(workDir, 'broken-comments.docx');
-    const broken = new AdmZip(basePath);
-    broken.updateFile('word/comments.xml', Buffer.from('<w:comments'));
-    writeFileSync(brokenPath, broken.toBuffer());
-    const brokenReport = parseToolJson(await client.request('tools/call', {
+    const invalidOutput = path.join(workDir, 'invalid-output.docx');
+    const originalComments = new AdmZip(basePath).readAsText('word/comments.xml');
+    const invalidParts = [
+      ['truncated', '<w:comments'],
+      ['mismatched tags', originalComments.replace('</w:r>', '</w:unexpected>')],
+      ['extra root', originalComments + '<extra/>'],
+      ['nonnumeric ID', originalComments.replace('w:id="1"', 'w:id="broken"')],
+    ];
+    for (const [label, invalidPart] of invalidParts) {
+      const broken = new AdmZip(basePath);
+      broken.updateFile('word/comments.xml', Buffer.from(invalidPart));
+      writeFileSync(brokenPath, broken.toBuffer());
+      const report = parseToolJson(await client.request('tools/call', {
+        name: 'docx_validate',
+        arguments: { path: brokenPath },
+      }));
+      assert.equal(report.valid, false, label);
+      assert.ok(report.errors.some((error) => error.includes('comment')), label);
+      const write = await client.request('tools/call', {
+        name: 'docx_add_comments',
+        arguments: {
+          path: brokenPath,
+          output_path: invalidOutput,
+          author: 'Copilot',
+          comments: [{ paragraph_index: 1, anchor_text: 'clear', text: 'A new comment.' }],
+        },
+      });
+      assert.match(getToolErrorText(write), /input comment parts/, label);
+      assert.throws(() => readFileSync(invalidOutput), { code: 'ENOENT' });
+    }
+
+    const modern = new AdmZip(basePath);
+    const relsPart = 'word/_rels/document.xml.rels';
+    const modernRelationship = '<Relationship Id="rId3" Type="http://schemas.microsoft.com/office/2016/09/relationships/commentsIds" Target="commentsIds.xml"/>';
+    const modernRels = modern.readAsText(relsPart).replace('</Relationships>', modernRelationship + '</Relationships>');
+    modern.updateFile(relsPart, Buffer.from(modernRels));
+    modern.addFile('word/commentsIds.xml', Buffer.from('<commentsIds'));
+    writeFileSync(brokenPath, modern.toBuffer());
+    const modernReport = parseToolJson(await client.request('tools/call', {
       name: 'docx_validate',
       arguments: { path: brokenPath },
     }));
-    assert.equal(brokenReport.valid, false);
-    assert.ok(brokenReport.errors.some((error) => error.includes('comment')));
+    assert.equal(modernReport.valid, false);
+    assert.ok(modernReport.errors.some((error) => error.includes('commentsIds.xml')));
+
+    const compatiblePath = path.join(workDir, 'compatible-content-types.docx');
+    const compatibleOutput = path.join(workDir, 'compatible-content-types-edited.docx');
+    const compatible = new AdmZip(basePath);
+    compatible.deleteFile('word/comments.xml');
+    compatible.addFile('word/comments.cml', Buffer.from(originalComments));
+    compatible.updateFile(relsPart, Buffer.from(compatible.readAsText(relsPart).replace('Target="comments.xml"', 'Target="comments.cml"')));
+    const compatibleTypes = compatible.readAsText('[Content_Types].xml')
+      .replace('<Override PartName="/word/comments.xml"', '<Default Extension="CML"')
+      .replace('PartName="/word/commentsExtended.xml"', 'PartName="/Word/CommentsExtended.xml"');
+    compatible.updateFile('[Content_Types].xml', Buffer.from(compatibleTypes));
+    writeFileSync(compatiblePath, compatible.toBuffer());
+    const compatibleReport = parseToolJson(await client.request('tools/call', {
+      name: 'docx_validate',
+      arguments: { path: compatiblePath },
+    }));
+    assert.equal(compatibleReport.valid, true, JSON.stringify(compatibleReport.errors));
+    parseToolJson(await client.request('tools/call', {
+      name: 'docx_edit_comment',
+      arguments: {
+        path: compatiblePath,
+        output_path: compatibleOutput,
+        comment_id: '1',
+        author: 'Supervisor',
+        action: 'replace',
+        new_text: 'Updated comment.',
+      },
+    }));
 
     const nestedPath = path.join(workDir, 'nested-edits.docx');
     const nested = new AdmZip(basePath);

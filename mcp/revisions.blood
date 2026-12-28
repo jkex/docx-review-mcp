@@ -1380,73 +1380,121 @@ fn pending_content_matches(pc: TrackedChangeInfo, cc: TrackedChangeInfo, filter_
     cc.after == pc.after
 }
 
-/// Find and consume an unconsumed open change in `cur_changes` matching `pc` under `id_tier`:
-/// - `0`: matching `(author, kind, before, after)` AND exact `del_id`/`ins_id`
-/// - `1`: matching `(author, kind, before, after)` AND matching non-empty `del_id` or `ins_id`
-fn find_pending_match(
-    pc: TrackedChangeInfo,
-    cur_changes: Vec<PairedChange>,
-    consumed: Vec<bool>,
-    filter_author: str,
-    id_tier: u64,
-) -> Option<u64> {
-    for i in 0..cur_changes.len() {
-        if consumed[i] {
-            continue
-        }
-        let cc = cur_changes[i].info
-        if !pending_content_matches(pc, cc, filter_author) {
-            continue
-        }
-        let id_ok = if id_tier == 0 {
-            cc.del_id == pc.del_id && cc.ins_id == pc.ins_id
-        } else {
-            (!pc.del_id.is_empty() && cc.del_id == pc.del_id) ||
-            (!pc.ins_id.is_empty() && cc.ins_id == pc.ins_id)
-        }
-        if id_ok {
-            return .Some(i)
-        }
-    }
-    .None
-}
-
 fn change_position(change: PairedChange) -> u64 {
     if change.del_node is .Some(node) { return node.text_offset }
     if change.ins_node is .Some(node) { return node.text_offset }
     0
 }
 
-/// Compare complete paragraph projections at the original edit position. A token
-/// appearing elsewhere in the paragraph or in an adjacent paragraph is insufficient.
-fn classify_disposition(change: PairedChange, previous: Vec<str>, current: Vec<str>) -> str {
-    let pc = change.info
-    let index = pc.paragraph_index
-    let context = previous[index]
-    let offset = change_position(change)
-    let prefix = context[0..offset]
-    let suffix = context[offset..context.len()]
-    let accepted = "${prefix}${pc.after}$suffix"
-    let rejected = "${prefix}${pc.before}$suffix"
-    if accepted.trim() == rejected.trim() { return "unknown" }
+fn has_protected_context(change: PairedChange) -> bool {
+    if change.del_node is .Some(node) && node.in_protected_span { return true }
+    if change.ins_node is .Some(node) && node.in_protected_span { return true }
+    false
+}
 
-    let result = "unknown"
-    for i in 0..current.len() {
-        if previous.len() == current.len() && i != index { continue }
-        let text = current[i].trim()
-        let status = if text == accepted.trim() {
-            "accepted"
-        } else if text == rejected.trim() {
-            "rejected"
-        } else if !pc.before.is_empty() && !pc.after.is_empty() &&
-            !prefix.trim().is_empty() && text.starts_with(prefix) && text.ends_with(suffix) {
-            "modified"
+fn same_edit_location(
+    previous: PairedChange,
+    current: PairedChange,
+    prev_texts: Vec<str>,
+    cur_texts: Vec<str>,
+) -> bool {
+    let pi = previous.info.paragraph_index
+    let ci = current.info.paragraph_index
+    (prev_texts.len() != cur_texts.len() || pi == ci) &&
+        change_position(previous) == change_position(current) &&
+        prev_texts[pi] == cur_texts[ci]
+}
+
+fn matching_ids(previous: TrackedChangeInfo, current: TrackedChangeInfo) -> bool {
+    (!previous.del_id.is_empty() && previous.del_id == current.del_id) ||
+        (!previous.ins_id.is_empty() && previous.ins_id == current.ins_id)
+}
+
+/// Advance all viable alignments by a fixed fragment or one of a revision's alternatives.
+/// Deduplicating offsets bounds the search by the length of the reviewed paragraph.
+fn advance_alignment(text: str, offsets: Vec<u64>, fragment: str, mut next: Vec<u64>) {
+    for offset in offsets {
+        let remaining = text[offset..text.len()]
+        let part = if offset == 0 { fragment.trim_start() } else { fragment }
+        let end: Option<u64> = if remaining.starts_with(part) {
+            .Some(offset + part.len())
+        } else if remaining == part.trim_end() {
+            .Some(text.len())
         } else {
-            "unknown"
+            .None
         }
-        if status != "unknown" {
-            if result != "unknown" { return "unknown" }
-            result = status
+        if end is .Some(pos) && !next.contains(pos) {
+            next.push(pos)
+        }
+    }
+}
+
+fn paragraph_matches(
+    context: str,
+    reviewed: str,
+    changes: Vec<PairedChange>,
+    open: Vec<str>,
+    indices: Vec<u64>,
+    target: u64,
+    accept_target: bool,
+) -> bool {
+    let text = reviewed.trim()
+    let offsets: Vec<u64> = [0]
+    let start: u64 = 0
+    for i in indices {
+        let position = change_position(changes[i])
+        if position < start { return false }
+        let fixed: Vec<u64> = []
+        advance_alignment(text, offsets, context[start..position], mut fixed)
+        let next: Vec<u64> = []
+        let info = changes[i].info
+        if open[i] != "" {
+            next.append_cloned(fixed)
+        } else {
+            if i != target || accept_target {
+                advance_alignment(text, fixed, info.after, mut next)
+            }
+            if i != target || !accept_target {
+                advance_alignment(text, fixed, info.before, mut next)
+            }
+        }
+        if next.len() == 0 { return false }
+        offsets = next
+        start = position
+    }
+    let final_offsets: Vec<u64> = []
+    advance_alignment(text, offsets, context[start..context.len()], mut final_offsets)
+    final_offsets.contains(text.len())
+}
+
+fn classify_disposition(
+    target: u64,
+    changes: Vec<PairedChange>,
+    open: Vec<str>,
+    groups: Vec<Vec<u64>>,
+    previous: Vec<str>,
+    current: Vec<str>,
+) -> str {
+    if has_protected_context(changes[target]) { return "unknown" }
+    let index = changes[target].info.paragraph_index
+    let indices = groups[index]
+    let same_length = previous.len() == current.len()
+    let first = if same_length { index } else { 0 }
+    let end = if same_length { index + 1 } else { current.len() }
+    let result = "unknown"
+    for i in first..end {
+        // An unchanged copy of another original paragraph is insufficient evidence of a shift.
+        if !same_length {
+            let duplicate = for pi in 0..previous.len() {
+                if pi != index && previous[pi].trim() == current[i].trim() { break true }
+            } else { false }
+            if duplicate { continue }
+        }
+        let accepted = paragraph_matches(previous[index], current[i], changes, open, indices, target, true)
+        let rejected = paragraph_matches(previous[index], current[i], changes, open, indices, target, false)
+        if accepted || rejected {
+            if (accepted && rejected) || result != "unknown" { return "unknown" }
+            result = if accepted { "accepted" } else { "rejected" }
         }
     }
     result
@@ -1472,103 +1520,59 @@ pub fn compare_change_dispositions(
     let prev_changes = pair_document_revs(prev_doc)
     let cur_changes = pair_document_revs(cur_doc)
 
-    let filtered: Vec<PairedChange> = []
-    for i in 0..prev_changes.len() {
-        let pc = prev_changes[i].info
-        if !agent_author.is_empty() && pc.author != agent_author {
-            continue
-        }
-        filtered.push(pair_copy(prev_changes[i]))
-    }
-
     let consumed: Vec<bool> = []
-    for _j in 0..cur_changes.len() {
-        consumed.push(false)
-    }
-    let is_pending: Vec<bool> = []
-    for _i in 0..filtered.len() {
-        is_pending.push(false)
-    }
-
-    let is_modified_open: Vec<bool> = []
-    for _i in 0..filtered.len() {
-        is_modified_open.push(false)
+    for _j in 0..cur_changes.len() { consumed.push(false) }
+    let open: Vec<str> = []
+    let groups: Vec<Vec<u64>> = []
+    for _p in 0..prev_doc.paragraph_texts.len() { groups.push([]) }
+    for i in 0..prev_changes.len() {
+        open.push("")
+        if !has_protected_context(prev_changes[i]) {
+            groups[prev_changes[i].info.paragraph_index].push(i)
+        }
     }
 
-    // Match 1:1 across two ID and content passes so ID-preserving open edits are never stolen by
-    // accepted duplicate edits with identical content.
-    for tier in 0..2 {
-        for i in 0..filtered.len() {
-            if is_pending[i] {
-                continue
+    // IDs survive many edits, but IDs alone cannot distinguish Word's renumbered revisions.
+    // Prefer unchanged content with a compatible location before considering an edited match.
+    for tier in 0..3 {
+        for i in 0..prev_changes.len() {
+            if open[i] != "" { continue }
+            let previous = prev_changes[i]
+            let pc = previous.info
+            let candidate: Option<u64> = .None
+            for j in 0..cur_changes.len() {
+                if consumed[j] { continue }
+                let current = cur_changes[j]
+                let cc = current.info
+                if pc.author != cc.author || pc.kind != cc.kind ||
+                    !same_edit_location(previous, current, prev_doc.paragraph_texts, cur_doc.paragraph_texts) { continue }
+                let same_content = pending_content_matches(pc, cc, "")
+                let same_ids = matching_ids(pc, cc)
+                let matches = if tier == 0 { same_ids && same_content }
+                    else if tier == 1 { same_content }
+                    else { same_ids }
+                if !matches { continue }
+                if candidate.is_some() {
+                    candidate = .None
+                    break
+                }
+                candidate = .Some(j)
             }
-            if find_pending_match(filtered[i].info, cur_changes, consumed, agent_author, tier) is .Some(j) {
+            if candidate is .Some(j) {
                 consumed[j] = true
-                is_pending[i] = true
+                open[i] = if tier == 2 { "modified" } else { "pending" }
             }
-        }
-    }
-
-    // Reserve edited changes with surviving IDs before falling back to content.
-    for i in 0..filtered.len() {
-        if is_pending[i] {
-            continue
-        }
-        let pc = filtered[i].info
-        for j in 0..cur_changes.len() {
-            if consumed[j] {
-                continue
-            }
-            let cc = cur_changes[j].info
-            let author_ok = if !agent_author.is_empty() {
-                cc.author == agent_author
-            } else {
-                cc.author == pc.author
-            }
-            let id_match = (!pc.del_id.is_empty() && cc.del_id == pc.del_id) ||
-                           (!pc.ins_id.is_empty() && cc.ins_id == pc.ins_id)
-            if author_ok && cc.kind == pc.kind && id_match {
-                consumed[j] = true
-                is_modified_open[i] = true
-                break
-            }
-        }
-    }
-
-    // Renumbered revisions need the same text and surrounding paragraph context.
-    for i in 0..filtered.len() {
-        if is_pending[i] || is_modified_open[i] { continue }
-        let pc = filtered[i].info
-        let context = prev_doc.paragraph_texts[pc.paragraph_index]
-        let candidate: Option<u64> = .None
-        for j in 0..cur_changes.len() {
-            let cc = cur_changes[j].info
-            if consumed[j] || !pending_content_matches(pc, cc, agent_author) ||
-                context != cur_doc.paragraph_texts[cc.paragraph_index] ||
-                change_position(filtered[i]) != change_position(cur_changes[j]) ||
-                (prev_doc.paragraph_texts.len() == cur_doc.paragraph_texts.len() &&
-                    pc.paragraph_index != cc.paragraph_index) { continue }
-            if candidate.is_some() {
-                candidate = .None
-                break
-            }
-            candidate = .Some(j)
-        }
-        if candidate is .Some(j) {
-            consumed[j] = true
-            is_pending[i] = true
         }
     }
 
     let out: Vec<ChangeDisposition> = []
-    for i in 0..filtered.len() {
-        let pc = filtered[i].info
-        let status = if is_pending[i] {
-            "pending"
-        } else if is_modified_open[i] {
-            "modified"
+    for i in 0..prev_changes.len() {
+        let pc = prev_changes[i].info
+        if !agent_author.is_empty() && pc.author != agent_author { continue }
+        let status = if open[i] != "" {
+            open[i].clone()
         } else {
-            classify_disposition(filtered[i], prev_doc.paragraph_texts, cur_doc.paragraph_texts)
+            classify_disposition(i, prev_changes, open, groups, prev_doc.paragraph_texts, cur_doc.paragraph_texts)
         }
         out.push(ChangeDisposition {
             change_id: pc.change_id.clone(),
