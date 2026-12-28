@@ -1,0 +1,1333 @@
+namespace docx_mcp.docx_io;
+
+/// Structured error returned by ZIP/OPC and filesystem operations.
+@derive(Eq, Show)
+pub struct IoError {
+    pub code: str
+    pub message: str
+}
+
+/// Result of validating an entire `.docx` ZIP/OPC package plus its main document part.
+@derive(Eq, Show, std.Json)
+pub struct DocxValidationReport {
+    pub valid: bool
+    pub entry_count: u64
+    pub errors: Vec<str>
+    pub warnings: Vec<str>
+    pub document: docx_mcp.ooxml.ValidationReport
+}
+
+/// Result summary returned after writing a patched `.docx` file.
+@derive(Eq, Show, std.Json)
+pub struct SuggestWriteResult {
+    pub output_path: str
+    pub applied_count: u64
+    pub revision_ids: Vec<u64>
+    pub date: str
+    pub untouched_entries: u64
+}
+
+/// Result summary returned after adding, replacing, or deleting comments in a `.docx` file.
+@derive(Eq, Show, std.Json)
+pub struct CommentsWriteResult {
+    pub output_path: str
+    pub comment_ids: Vec<u64>
+    pub date: str
+    pub untouched_entries: u64
+}
+
+/// Result summary returned after updating or reverting a tracked change in a `.docx` file.
+@derive(Eq, Show, std.Json)
+pub struct UpdateChangeWriteResult {
+    pub output_path: str
+    pub change_id: str
+    pub action: str
+    pub revision_ids: Vec<u64>
+    pub date: str
+    pub untouched_entries: u64
+}
+
+/// Root comment paired with its threaded replies and anchor context.
+@derive(Eq, Show, std.Json)
+pub struct CommentThread {
+    pub root: docx_mcp.comments.CommentInfo
+    pub replies: Vec<docx_mcp.comments.CommentInfo>
+    pub done: bool
+    pub paragraph_index: Option<u64>
+    pub anchor_text: str
+}
+
+/// Combined feedback view of comment threads, user comments, open changes, and prior dispositions.
+@derive(Eq, Show, std.Json)
+pub struct FeedbackReport {
+    pub agent_author: str
+    pub agent_comment_threads: Vec<CommentThread>
+    pub user_comments: Vec<docx_mcp.comments.CommentInfo>
+    pub open_agent_changes: Vec<docx_mcp.revisions.TrackedChangeInfo>
+    pub previous_change_dispositions: Vec<docx_mcp.revisions.ChangeDisposition>
+}
+
+const STRICT_OOXML_PREFIX: str = "http://purl.oclc.org/ooxml/"
+const OFFICE_DOC_REL_TYPE: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"
+const STYLES_REL_TYPE: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles"
+const COMMENTS_REL_TYPE: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments"
+const COMMENTS_EXT_REL_TYPE: str = "http://schemas.microsoft.com/office/2011/relationships/commentsExtended"
+const COMMENTS_IDS_REL_TYPE: str = "http://schemas.microsoft.com/office/2016/09/relationships/commentsIds"
+const COMMENTS_EXTENSIBLE_REL_TYPE: str = "http://schemas.microsoft.com/office/2018/08/relationships/commentsExtensible"
+
+fn make_err(code: str, message: str) -> IoError {
+    IoError { code: code.clone(), message: message.clone() }
+}
+
+fn bytes_eq_str(a: [u8], s: str) -> bool {
+    if a.len() != s.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != s.byte(i) { return false }
+    }
+    true
+}
+
+fn fmt_xml_err(err: xml.Error) -> str {
+    match err {
+        .Malformed { at, fault } => "Malformed XML at byte $at: $fault",
+        .Truncated { at } => "Truncated XML token at byte $at",
+        .TooLarge { at, cap } => "XML token at byte $at exceeds cap $cap",
+        .TooManyAttributes { at, cap } => "XML tag at byte $at exceeds attribute cap $cap",
+        .WrongState { at } => "XML scanner wrong state at byte $at",
+    }
+}
+
+/// Normalize an OPC relationship target relative to `base_dir` (e.g. `"word/"` or `""`).
+/// Strips leading `/` for package-root-absolute targets and collapses `.` / `..` segments.
+/// Returns `""` if the target is empty or escapes the package root.
+fn resolve_rel_target(base_dir: str, target: str) -> str {
+    let trimmed = target.trim()
+    if trimmed.is_empty() { return "" }
+    let combined = if trimmed.byte(0) == '/' {
+        trimmed.clone()
+    } else if base_dir.is_empty() {
+        trimmed.clone()
+    } else {
+        "${base_dir}${trimmed}"
+    }
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..=combined.len() {
+        if i == combined.len() || combined.byte(i) == '/' {
+            if i > start {
+                let seg = combined[start..i]
+                if seg == "." {
+                    // skip current-directory segment
+                } else if seg == ".." {
+                    if parts.len() == 0 {
+                        return ""
+                    }
+                    let _ = try { parts.pop()? }
+                } else {
+                    parts.push(seg.clone())
+                }
+            }
+            start = i + 1
+        }
+    }
+    std.text.join(parts, "/")
+}
+
+/// Return `(base_dir, rels_path)` for an OPC part (e.g. `"word/document2.xml"` ->
+/// `("word/", "word/_rels/document2.xml.rels")`).
+fn rels_path_for_part(part_path: str) -> (str, str) {
+    let last_slash: Option<u64> = .None
+    for i in 0..part_path.len() {
+        if part_path.byte(i) == '/' {
+            last_slash = .Some(i)
+        }
+    }
+    match last_slash {
+        .Some(idx) => {
+            let dir = part_path[0..idx + 1].clone()
+            let file = part_path[idx + 1..part_path.len()].clone()
+            (dir.clone(), "${dir}_rels/${file}.rels")
+        }
+        .None => ("", "_rels/${part_path}.rels"),
+    }
+}
+
+/// Scan an OPC `.rels` XML part for a relationship of `want_type`, rejecting any
+/// OOXML Strict (`http://purl.oclc.org/ooxml/`) relationship or namespace URI.
+fn find_rel_target(rels_bytes: [u8], want_type: str, base_dir: str) -> Option<str> fails { IoError } {
+    if rels_bytes.len() == 0 {
+        fail make_err("invalid_rels", "relationship part is empty")
+    }
+    let scanner = xml.Scanner.new()
+    scanner.push(rels_bytes)
+    scanner.finish()
+    let found: Option<str> = .None
+    while true {
+        let step = scanner.next() catch { e =>
+            fail make_err("invalid_rels", "malformed relationship XML: ${fmt_xml_err(e)}")
+        }
+        match step {
+            .Token { token } => match token.kind {
+                .StartTag | .EmptyTag => {
+                    let attrs = token.attrs(rels_bytes)
+                    while true {
+                        let .Some(a) = attrs.next(rels_bytes) else { break }
+                        let aq = a.qualified(rels_bytes)
+                        if bytes_eq_str(aq, "xmlns") || (aq.len() > 6 && bytes_eq_str(a.prefix(rels_bytes), "xmlns")) {
+                            let val = a.value(rels_bytes)
+                            if val.starts_with(STRICT_OOXML_PREFIX) {
+                                fail make_err("strict_ooxml_unsupported", "OOXML Strict packages (purl.oclc.org) are not supported")
+                            }
+                        }
+                    }
+                    let q = std.text.from_utf8_lossy(token.qualified(rels_bytes))
+                    if q == "Relationship" || q.ends_with(":Relationship") {
+                        let rel_type = if token.attr_qualified(rels_bytes, "Type") is .Some(a) { a.value(rels_bytes) } else { "" }
+                        if rel_type.starts_with(STRICT_OOXML_PREFIX) {
+                            fail make_err("strict_ooxml_unsupported", "OOXML Strict packages (purl.oclc.org) are not supported")
+                        }
+                        if rel_type == want_type && found.is_none() {
+                            let mode = if token.attr_qualified(rels_bytes, "TargetMode") is .Some(a) { a.value(rels_bytes) } else { "" }
+                            if mode != "External" && mode != "external" {
+                                let raw_target = if token.attr_qualified(rels_bytes, "Target") is .Some(a) { a.value(rels_bytes) } else { "" }
+                                let norm = resolve_rel_target(base_dir, raw_target)
+                                if !norm.is_empty() {
+                                    found = .Some(norm)
+                                }
+                            }
+                        }
+                    }
+                }
+                .EndTag | .Text | .Cdata | .Comment | .Pi | .Declaration => ()
+            }
+            .NeedMore => fail make_err("invalid_rels", "unexpected NeedMore in relationship XML"),
+            .Eof => break,
+        }
+    }
+    found
+}
+
+/// Resolve the main document part path via `_rels/.rels`, rejecting OOXML Strict packages.
+fn resolve_main_document_path(archive: zip.Archive, opts: zip.Options) -> str fails { IoError } {
+    if archive.find("_rels/.rels").is_none() {
+        fail make_err("missing_rels", "missing required OPC part: _rels/.rels")
+    }
+    let rels_bytes = archive.bytes("_rels/.rels", opts) catch { e =>
+        fail make_err("invalid_zip", "failed to extract _rels/.rels: ${fmt_zip_err(e)}")
+    }
+    let target_opt = find_rel_target(rels_bytes.view_of(), OFFICE_DOC_REL_TYPE, "")?
+    match target_opt {
+        .Some(p) => p,
+        .None => fail make_err("missing_document_xml", "no officeDocument relationship found in _rels/.rels"),
+    }
+}
+
+/// Resolve an optional relationship target via the main document part's `.rels` (non-fatal).
+fn resolve_optional_rel_path(archive: zip.Archive, doc_path: str, rel_type: str, opts: zip.Options) -> Option<str> {
+    let (base_dir, rels_path) = rels_path_for_part(doc_path)
+    if archive.find(rels_path).is_none() {
+        return .None
+    }
+    let r_res: Result<Vec<u8>, zip.Error> = try { archive.bytes(rels_path, opts)? }
+    let rels_bytes = match r_res {
+        .Ok(b) => b,
+        .Err(_) => return .None,
+    }
+    let t_res: Result<Option<str>, IoError> = try { find_rel_target(rels_bytes.view_of(), rel_type, base_dir)? }
+    match t_res {
+        .Ok(opt) => opt,
+        .Err(_) => .None,
+    }
+}
+
+/// Resolve the styles part path via the main document part's `.rels` (optional, non-fatal).
+fn resolve_styles_path(archive: zip.Archive, doc_path: str, opts: zip.Options) -> Option<str> {
+    resolve_optional_rel_path(archive, doc_path, STYLES_REL_TYPE, opts)
+}
+
+/// Extracted comment part paths, existence flags, and raw XML bytes from an archive.
+struct CommentsParts {
+    comments_path: str
+    comments_exists: bool
+    comments_xml: Vec<u8>
+    comments_ext_path: str
+    comments_ext_exists: bool
+    comments_ext_xml: Vec<u8>
+}
+
+/// Resolve and extract an optional part using the main document part's `.rels`,
+/// falling back to `fallback_path`. Returns `(resolved_path, exists, bytes)`.
+fn read_optional_part(
+    archive: zip.Archive,
+    doc_path: str,
+    rel_type: str,
+    fallback_path: str,
+    opts: zip.Options,
+) -> (str, bool, Vec<u8>) fails { IoError } {
+    let rel = resolve_optional_rel_path(archive, doc_path, rel_type, opts)
+    let candidate = rel ?? fallback_path
+    if archive.find(candidate).is_some() {
+        let data = archive.bytes(candidate, opts) catch { e =>
+            fail make_err("invalid_zip", "failed to extract $candidate: ${fmt_zip_err(e)}")
+        }
+        (candidate.clone(), true, data)
+    } else if candidate != fallback_path && archive.find(fallback_path).is_some() {
+        let data = archive.bytes(fallback_path, opts) catch { e =>
+            fail make_err("invalid_zip", "failed to extract $fallback_path: ${fmt_zip_err(e)}")
+        }
+        (fallback_path.clone(), true, data)
+    } else {
+        (fallback_path.clone(), false, [])
+    }
+}
+
+/// Resolve and extract optional `comments.xml` and `commentsExtended.xml` parts using the
+/// main document part's `.rels`, falling back to `word/comments.xml` and `word/commentsExtended.xml`.
+fn read_comments_parts(archive: zip.Archive, doc_path: str, opts: zip.Options) -> CommentsParts fails { IoError } {
+    let rel_comments = resolve_optional_rel_path(archive, doc_path, COMMENTS_REL_TYPE, opts)
+    let comments_candidate = rel_comments ?? "word/comments.xml"
+    let comments_path: str = "word/comments.xml"
+    let comments_exists: bool = false
+    let comments_xml: Vec<u8> = []
+    if archive.find(comments_candidate).is_some() {
+        comments_path = comments_candidate.clone()
+        comments_exists = true
+        comments_xml = archive.bytes(comments_path, opts) catch { e =>
+            fail make_err("invalid_zip", "failed to extract $comments_path: ${fmt_zip_err(e)}")
+        }
+    } else if comments_candidate != "word/comments.xml" && archive.find("word/comments.xml").is_some() {
+        comments_path = "word/comments.xml"
+        comments_exists = true
+        comments_xml = archive.bytes("word/comments.xml", opts) catch { e =>
+            fail make_err("invalid_zip", "failed to extract word/comments.xml: ${fmt_zip_err(e)}")
+        }
+    }
+
+    let rel_ext = resolve_optional_rel_path(archive, doc_path, COMMENTS_EXT_REL_TYPE, opts)
+    let ext_candidate = rel_ext ?? "word/commentsExtended.xml"
+    let comments_ext_path: str = "word/commentsExtended.xml"
+    let comments_ext_exists: bool = false
+    let comments_ext_xml: Vec<u8> = []
+    if archive.find(ext_candidate).is_some() {
+        comments_ext_path = ext_candidate.clone()
+        comments_ext_exists = true
+        comments_ext_xml = archive.bytes(comments_ext_path, opts) catch { e =>
+            fail make_err("invalid_zip", "failed to extract $comments_ext_path: ${fmt_zip_err(e)}")
+        }
+    } else if ext_candidate != "word/commentsExtended.xml" && archive.find("word/commentsExtended.xml").is_some() {
+        comments_ext_path = "word/commentsExtended.xml"
+        comments_ext_exists = true
+        comments_ext_xml = archive.bytes("word/commentsExtended.xml", opts) catch { e =>
+            fail make_err("invalid_zip", "failed to extract word/commentsExtended.xml: ${fmt_zip_err(e)}")
+        }
+    }
+
+    CommentsParts {
+        comments_path,
+        comments_exists,
+        comments_xml,
+        comments_ext_path,
+        comments_ext_exists,
+        comments_ext_xml,
+    }
+}
+
+fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+fn fmt_zip_err(e: zip.Error) -> str {
+    match e {
+        .Truncated => "ZIP archive is truncated",
+        .Malformed => "ZIP archive is malformed",
+        .InvalidName { len } => "ZIP entry has invalid name (len=$len)",
+        .DuplicateEntry => "ZIP archive contains duplicate entry name",
+        .Overlap => "ZIP archive entries overlap",
+        .Unsupported { feature } => "ZIP archive uses unsupported feature: $feature",
+        .TooManyEntries { count, limit } => "ZIP archive has $count entries (limit $limit)",
+        .ArchiveTooLarge { size, limit } => "ZIP archive size $size exceeds limit $limit",
+        .EntryTooLarge { size, limit } => "ZIP entry size $size exceeds limit $limit",
+        .AggregateTooLarge { used, size, limit } => "ZIP inflated total ($used + $size) exceeds limit $limit",
+        .InflatedTooLarge { limit } => "ZIP entry inflated beyond limit $limit",
+        .SizeMismatch => "ZIP entry uncompressed size mismatch",
+        .CrcMismatch => "ZIP entry CRC-32 mismatch",
+        .Missing => "ZIP entry not found",
+    }
+}
+
+/// Read the raw uncompressed bytes of the main document part (resolved via `_rels/.rels`)
+/// from a `.docx` file with full ZIP header, size, and CRC-32 verification.
+pub fn read_document_xml(path: str) -> Vec<u8> needs { std.sys.Fs } fails { IoError } {
+    if path.trim().is_empty() {
+        fail make_err("invalid_path", "path must be non-empty")
+    }
+    let bytes = std.sys.Fs.read(path) catch { e =>
+        fail make_err("io_error", "failed to read '$path': $e")
+    }
+    let opts = zip.Options.default()
+    let archive = zip.Archive.from_bytes_with(bytes.view_of(), opts) catch { e =>
+        fail make_err("invalid_zip", fmt_zip_err(e))
+    }
+    let doc_path = resolve_main_document_path(archive, opts)?
+    let xml = archive.bytes(doc_path, opts) catch { e =>
+        fail make_err("missing_document_xml", "failed to extract $doc_path: ${fmt_zip_err(e)}")
+    }
+    xml
+}
+
+/// Read the main document part (resolved via `_rels/.rels`) and optional styles part
+/// (resolved via the main part's `.rels`, falling back to `word/styles.xml`) from a single
+/// read of the `.docx` archive.
+pub fn read_document_and_styles(path: str) -> (Vec<u8>, Vec<u8>) needs { std.sys.Fs } fails { IoError } {
+    if path.trim().is_empty() {
+        fail make_err("invalid_path", "path must be non-empty")
+    }
+    let bytes = std.sys.Fs.read(path) catch { e =>
+        fail make_err("io_error", "failed to read '$path': $e")
+    }
+    let opts = zip.Options.default()
+    let archive = zip.Archive.from_bytes_with(bytes.view_of(), opts) catch { e =>
+        fail make_err("invalid_zip", fmt_zip_err(e))
+    }
+    let doc_path = resolve_main_document_path(archive, opts)?
+    let doc_xml = archive.bytes(doc_path, opts) catch { e =>
+        fail make_err("missing_document_xml", "failed to extract $doc_path: ${fmt_zip_err(e)}")
+    }
+    // Styles only refine heading levels; a missing or unreadable part must not block
+    // `docx_outline`, so any extraction failure falls back to an empty style table.
+    let styles_path = resolve_styles_path(archive, doc_path, opts) ?? "word/styles.xml"
+    let styles_xml: Vec<u8> = if archive.find(styles_path).is_some() {
+        let s_res: Result<Vec<u8>, zip.Error> = try { archive.bytes(styles_path, opts)? }
+        match s_res {
+            .Ok(b) => b,
+            .Err(_) => [],
+        }
+    } else if styles_path != "word/styles.xml" && archive.find("word/styles.xml").is_some() {
+        let s_res: Result<Vec<u8>, zip.Error> = try { archive.bytes("word/styles.xml", opts)? }
+        match s_res {
+            .Ok(b) => b,
+            .Err(_) => [],
+        }
+    } else {
+        []
+    }
+    (doc_xml, styles_xml)
+}
+
+/// Verify input/output paths are non-empty, distinct after normalization, and that
+/// `output_path` does not already exist on disk. This is an early, friendly check only; the
+/// authoritative guard is the exclusive create in `write_new_file`.
+fn check_output_path(path: str, output_path: str) needs { std.sys.Fs } fails { IoError } {
+    if path.trim().is_empty() {
+        fail make_err("invalid_path", "input path must be non-empty")
+    }
+    if output_path.trim().is_empty() {
+        fail make_err("invalid_output_path", "output_path must be non-empty")
+    }
+    let norm_in = std.path.normalize(path)
+    let norm_out = std.path.normalize(output_path)
+    if norm_in == norm_out {
+        fail make_err("overwrite_refused", "output_path must not resolve to the same file as path ('$norm_in')")
+    }
+    let exists = std.sys.Fs.exists(output_path) catch { e =>
+        fail make_err("io_error", "failed to stat '$output_path': $e")
+    }
+    if exists {
+        fail make_err("overwrite_refused", "output_path '$output_path' already exists; refusing to overwrite")
+    }
+}
+
+/// Verify every entry of `archive` (CRC-32 and sizes) by inflating it before any entry is copied
+/// verbatim into a new package, so a corrupt untouched part is never propagated silently.
+fn verify_all_entries(archive: zip.Archive, opts: zip.Options) fails { IoError } {
+    let entries = archive.entries()
+    for i in 0..entries.len() {
+        let res: Result<Vec<u8>, zip.Error> = try { archive.bytes_at(i, opts)? }
+        if res is .Err(e) {
+            fail make_err("invalid_zip", "entry '${entries[i].path}' failed verification: ${fmt_zip_err(e)}")
+        }
+    }
+}
+
+/// Create `output_path` exclusively (`O_CREAT | O_EXCL` via `OpenHow.CreateNew`) and write
+/// `bytes` to it. Fails `overwrite_refused` if anything (file, directory, symlink, even a
+/// dangling one) already exists there, closing the check-then-write race. On a write error the
+/// partially written file this call created is removed.
+fn write_new_file(output_path: str, bytes: [u8]) needs { std.sys.Fs } fails { IoError } {
+    let fd = std.sys.Fs.open(output_path, .CreateNew) catch { e =>
+        if e.kind is .Exists {
+            fail make_err("overwrite_refused", "output_path '$output_path' already exists; refusing to overwrite")
+        } else {
+            fail make_err("io_error", "failed to create '$output_path': $e")
+        }
+    }
+    let wr: Result<(), std.sys.IoError> = try { std.sys.Fs.write_all(fd, bytes)? }
+    if wr is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        let _ = try { std.sys.Fs.remove(output_path)? }
+        fail make_err("io_error", "failed to write '$output_path': $e")
+    }
+    let cl: Result<(), std.sys.IoError> = try { std.sys.Fs.close(move fd)? }
+    if cl is .Err(e) {
+        let _ = try { std.sys.Fs.remove(output_path)? }
+        fail make_err("io_error", "failed to close '$output_path': $e")
+    }
+}
+
+/// Check that patching introduced no new validation errors and changed no protected structure
+/// (paragraphs, bookmarks, fields, Zotero fields); only the new revisions may be added.
+fn check_patched_document(doc_path: str, original: [u8], patched: [u8], new_revisions: u64) fails { IoError } {
+    let pre = docx_mcp.ooxml.validate_document(original)
+    let post = docx_mcp.ooxml.validate_document(patched)
+    let introduced: Vec<str> = []
+    for i in 0..post.errors.len() {
+        if !pre.errors.contains(post.errors[i]) {
+            introduced.push(post.errors[i].clone())
+        }
+    }
+    if introduced.len() > 0 {
+        fail make_err(
+            "post_patch_validation_failed",
+            "patched $doc_path failed validation: ${std.text.join(introduced, "; ")}",
+        )
+    }
+    if post.paragraph_count != pre.paragraph_count ||
+       post.bookmark_count != pre.bookmark_count ||
+       post.field_count != pre.field_count ||
+       post.zotero_field_count != pre.zotero_field_count ||
+       post.revision_count != pre.revision_count + new_revisions {
+        fail make_err(
+            "post_patch_validation_failed",
+            "patched $doc_path changed protected structure (paragraphs ${pre.paragraph_count}->${post.paragraph_count}, bookmarks ${pre.bookmark_count}->${post.bookmark_count}, fields ${pre.field_count}->${post.field_count}, zotero ${pre.zotero_field_count}->${post.zotero_field_count}, revisions ${pre.revision_count}+$new_revisions->${post.revision_count})",
+        )
+    }
+}
+
+/// Check that patching introduced no new validation errors and preserved protected document
+/// structure (paragraphs, bookmarks, fields, Zotero fields).
+fn check_no_new_validation_errors(doc_path: str, original: [u8], patched: [u8]) fails { IoError } {
+    let pre = docx_mcp.ooxml.validate_document(original)
+    let post = docx_mcp.ooxml.validate_document(patched)
+    let introduced: Vec<str> = []
+    for i in 0..post.errors.len() {
+        if !pre.errors.contains(post.errors[i]) {
+            introduced.push(post.errors[i].clone())
+        }
+    }
+    if introduced.len() > 0 {
+        fail make_err(
+            "post_patch_validation_failed",
+            "patched $doc_path failed validation: ${std.text.join(introduced, "; ")}",
+        )
+    }
+    if post.paragraph_count != pre.paragraph_count ||
+       post.bookmark_count != pre.bookmark_count ||
+       post.field_count != pre.field_count ||
+       post.zotero_field_count != pre.zotero_field_count {
+        fail make_err(
+            "post_patch_validation_failed",
+            "patched $doc_path changed protected structure (paragraphs ${pre.paragraph_count}->${post.paragraph_count}, bookmarks ${pre.bookmark_count}->${post.bookmark_count}, fields ${pre.field_count}->${post.field_count}, zotero ${pre.zotero_field_count}->${post.zotero_field_count})",
+        )
+    }
+}
+
+/// Replacement or newly created part entry for `rebuild_docx_with_replacements`.
+struct ZipReplacement {
+    path: str
+    bytes: Vec<u8>
+}
+
+/// Rebuild a `.docx` archive replacing any entries listed in `replacements`, appending any
+/// newly created paths, and copying every untouched entry byte-for-byte verbatim via
+/// `into_entries()` / `put_entry()`.
+fn rebuild_docx_with_replacements(
+    move archive: zip.Archive,
+    replacements: Vec<ZipReplacement>,
+) -> (Vec<u8>, u64) fails { IoError } {
+    let entries = zip.Archive.into_entries(move archive)
+    let out = zip.Archive.new()
+    let untouched: u64 = 0
+    let written: Set<str> = Set.new()
+    for entry in move entries {
+        let repl_idx: Option<u64> = .None
+        for i in 0..replacements.len() {
+            if replacements[i].path == entry.path {
+                repl_idx = .Some(i)
+                break
+            }
+        }
+        match repl_idx {
+            .Some(i) => {
+                let p = replacements[i].path
+                out.put(p, replacements[i].bytes.view_of(), .Deflated) catch { e =>
+                    fail make_err("zip_write_error", "failed to compress $p: ${fmt_zip_err(e)}")
+                }
+                let _ = written.insert(p.clone())
+            }
+            .None => {
+                out.put_entry(move entry) catch { e =>
+                    fail make_err("zip_write_error", "failed to copy entry: ${fmt_zip_err(e)}")
+                }
+                untouched += 1
+            }
+        }
+    }
+    for i in 0..replacements.len() {
+        let p = replacements[i].path
+        if !written.contains(p) {
+            out.put(p, replacements[i].bytes.view_of(), .Deflated) catch { e =>
+                fail make_err("zip_write_error", "failed to compress $p: ${fmt_zip_err(e)}")
+            }
+        }
+    }
+    (zip.Archive.to_bytes(out), untouched)
+}
+
+/// Build the list of ZIP replacements for a comments patch, creating `[Content_Types].xml`
+/// overrides and `<main>.rels` relationship entries when `word/comments.xml` and/or
+/// `word/commentsExtended.xml` are newly created.
+fn build_comments_replacements(
+    archive: zip.Archive,
+    doc_path: str,
+    orig_doc_xml: [u8],
+    parts: CommentsParts,
+    move patched_doc_xml: Vec<u8>,
+    move patched_comments_xml: Vec<u8>,
+    move patched_ext_xml: Option<Vec<u8>>,
+    opts: zip.Options,
+) -> Vec<ZipReplacement> fails { IoError } {
+    let replacements: Vec<ZipReplacement> = []
+    if !bytes_equal(orig_doc_xml, patched_doc_xml.view_of()) {
+        replacements.push(ZipReplacement { path: doc_path.clone(), bytes: move patched_doc_xml })
+    }
+    replacements.push(ZipReplacement { path: parts.comments_path.clone(), bytes: move patched_comments_xml })
+    let need_comments_reg = !parts.comments_exists
+    let need_ext_reg: bool = false
+    if move patched_ext_xml is .Some(ext_bytes) {
+        if !parts.comments_ext_exists {
+            need_ext_reg = true
+        }
+        if !parts.comments_ext_exists || !bytes_equal(parts.comments_ext_xml.view_of(), ext_bytes.view_of()) {
+            replacements.push(ZipReplacement { path: parts.comments_ext_path.clone(), bytes: move ext_bytes })
+        }
+    }
+    if need_comments_reg || need_ext_reg {
+        let ct_orig: Vec<u8> = if archive.find("[Content_Types].xml").is_some() {
+            archive.bytes("[Content_Types].xml", opts) catch { e =>
+                fail make_err("invalid_zip", "failed to extract [Content_Types].xml: ${fmt_zip_err(e)}")
+            }
+        } else {
+            []
+        }
+        let ct_patched: Vec<u8> = if need_comments_reg && need_ext_reg {
+            let ct_step = docx_mcp.comments.ensure_comments_content_type(ct_orig.view_of())
+            docx_mcp.comments.ensure_comments_ext_content_type(ct_step.view_of())
+        } else if need_comments_reg {
+            docx_mcp.comments.ensure_comments_content_type(ct_orig.view_of())
+        } else {
+            docx_mcp.comments.ensure_comments_ext_content_type(ct_orig.view_of())
+        }
+        if ct_orig.len() == 0 || !bytes_equal(ct_orig.view_of(), ct_patched.view_of()) {
+            replacements.push(ZipReplacement { path: "[Content_Types].xml", bytes: ct_patched })
+        }
+
+        let (_, rels_path) = rels_path_for_part(doc_path)
+        let rels_orig: Vec<u8> = if archive.find(rels_path).is_some() {
+            archive.bytes(rels_path, opts) catch { e =>
+                fail make_err("invalid_zip", "failed to extract $rels_path: ${fmt_zip_err(e)}")
+            }
+        } else {
+            []
+        }
+        let rels_patched: Vec<u8> = if need_comments_reg && need_ext_reg {
+            let rels_step = docx_mcp.comments.ensure_comments_rel(rels_orig.view_of())
+            docx_mcp.comments.ensure_comments_ext_rel(rels_step.view_of())
+        } else if need_comments_reg {
+            docx_mcp.comments.ensure_comments_rel(rels_orig.view_of())
+        } else {
+            docx_mcp.comments.ensure_comments_ext_rel(rels_orig.view_of())
+        }
+        if rels_orig.len() == 0 || !bytes_equal(rels_orig.view_of(), rels_patched.view_of()) {
+            replacements.push(ZipReplacement { path: rels_path, bytes: rels_patched })
+        }
+    }
+    replacements
+}
+
+/// Rebuild a `.docx` archive replacing `doc_path` and copying every other entry
+/// byte-for-byte verbatim via `into_entries()` / `put_entry()`.
+fn rebuild_docx_from_archive(
+    move archive: zip.Archive,
+    doc_path: str,
+    patched_doc_xml: [u8],
+) -> (Vec<u8>, u64) fails { IoError } {
+    if archive.find(doc_path).is_none() {
+        fail make_err("missing_document_xml", "input archive does not contain $doc_path")
+    }
+
+    let entries = zip.Archive.into_entries(move archive)
+    let out = zip.Archive.new()
+    let untouched: u64 = 0
+    for entry in move entries {
+        if entry.path == doc_path {
+            out.put(doc_path, patched_doc_xml, .Deflated) catch { e =>
+                fail make_err("zip_write_error", "failed to compress $doc_path: ${fmt_zip_err(e)}")
+            }
+        } else {
+            out.put_entry(move entry) catch { e =>
+                fail make_err("zip_write_error", "failed to copy entry: ${fmt_zip_err(e)}")
+            }
+            untouched += 1
+        }
+    }
+
+    (zip.Archive.to_bytes(out), untouched)
+}
+
+/// Write a new `.docx` to `output_path`, copying every entry except the main document part
+/// (resolved via `_rels/.rels`) byte-for-byte verbatim via `into_entries()` / `put_entry()`,
+/// and replacing it with `patched_doc_xml`. Refuses in-place or existing-file overwrite.
+pub fn write_patched_docx(
+    path: str,
+    output_path: str,
+    patched_doc_xml: [u8],
+) -> u64 needs { std.sys.Fs } fails { IoError } {
+    check_output_path(path, output_path)?
+
+    let bytes = std.sys.Fs.read(path) catch { e =>
+        fail make_err("io_error", "failed to read '$path': $e")
+    }
+    let opts = zip.Options.default()
+    let archive = zip.Archive.from_bytes_with(bytes.view_of(), opts) catch { e =>
+        fail make_err("invalid_zip", fmt_zip_err(e))
+    }
+    verify_all_entries(archive, opts)?
+    let doc_path = resolve_main_document_path(archive, opts)?
+    let (out_bytes, untouched) = rebuild_docx_from_archive(move archive, doc_path, patched_doc_xml)?
+    write_new_file(output_path, out_bytes.view_of())?
+    untouched
+}
+
+/// Read, patch, and write a `.docx` file end-to-end using a single read of the input archive
+/// (eliminating double-read TOCTOU). Refuses in-place or existing-file overwrite.
+pub fn patch_docx_file(
+    path: str,
+    output_path: str,
+    author: str,
+    iso_date: str,
+    changes: Vec<docx_mcp.ooxml.ChangeRequest>,
+) -> SuggestWriteResult needs { std.sys.Fs } fails { IoError } {
+    check_output_path(path, output_path)?
+
+    let bytes = std.sys.Fs.read(path) catch { e =>
+        fail make_err("io_error", "failed to read '$path': $e")
+    }
+    let opts = zip.Options.default()
+    let archive = zip.Archive.from_bytes_with(bytes.view_of(), opts) catch { e =>
+        fail make_err("invalid_zip", fmt_zip_err(e))
+    }
+    // Verify CRC-32/sizes of every entry (including the ones copied verbatim) up front.
+    verify_all_entries(archive, opts)?
+    let doc_path = resolve_main_document_path(archive, opts)?
+    let doc_xml = archive.bytes(doc_path, opts) catch { e =>
+        fail make_err("missing_document_xml", "failed to extract $doc_path: ${fmt_zip_err(e)}")
+    }
+    let patched = docx_mcp.ooxml.suggest_changes(
+        doc_xml.view_of(),
+        author,
+        iso_date,
+        changes,
+    ) catch { e =>
+        fail make_err(e.code, e.message)
+    }
+    check_patched_document(doc_path, doc_xml.view_of(), patched.xml_bytes.view_of(), patched.meta.revision_ids.len())?
+    let (out_bytes, untouched) = rebuild_docx_from_archive(move archive, doc_path, patched.xml_bytes.view_of())?
+    // Exclusive create: never overwrites a file or symlink that appeared after the early check.
+    write_new_file(output_path, out_bytes.view_of())?
+    SuggestWriteResult {
+        output_path: output_path.clone(),
+        applied_count: patched.meta.applied_count,
+        revision_ids: patched.meta.revision_ids,
+        date: patched.meta.date,
+        untouched_entries: untouched,
+    }
+}
+
+/// Read all comments (with threading, done state, paragraph index, and anchor text) from a `.docx`.
+pub fn read_comments_file(path: str) -> Vec<docx_mcp.comments.CommentInfo> needs { std.sys.Fs } fails { IoError } {
+    if path.trim().is_empty() {
+        fail make_err("invalid_path", "path must be non-empty")
+    }
+    let bytes = std.sys.Fs.read(path) catch { e =>
+        fail make_err("io_error", "failed to read '$path': $e")
+    }
+    let opts = zip.Options.default()
+    let archive = zip.Archive.from_bytes_with(bytes.view_of(), opts) catch { e =>
+        fail make_err("invalid_zip", fmt_zip_err(e))
+    }
+    let doc_path = resolve_main_document_path(archive, opts)?
+    let doc_xml = archive.bytes(doc_path, opts) catch { e =>
+        fail make_err("missing_document_xml", "failed to extract $doc_path: ${fmt_zip_err(e)}")
+    }
+    let parts = read_comments_parts(archive, doc_path, opts)?
+    docx_mcp.comments.read_comments(
+        doc_xml.view_of(),
+        parts.comments_xml.view_of(),
+        parts.comments_ext_xml.view_of(),
+    ) catch { e =>
+        fail make_err(e.code, e.message)
+    }
+}
+
+/// Add anchored comments and/or threaded replies to a copy of a `.docx` file using a single
+/// read of the input archive and exclusive creation of `output_path`.
+pub fn add_comments_file(
+    path: str,
+    output_path: str,
+    author: str,
+    iso_date: str,
+    requests: Vec<docx_mcp.comments.AddCommentRequest>,
+) -> CommentsWriteResult needs { std.sys.Fs } fails { IoError } {
+    check_output_path(path, output_path)?
+
+    let bytes = std.sys.Fs.read(path) catch { e =>
+        fail make_err("io_error", "failed to read '$path': $e")
+    }
+    let opts = zip.Options.default()
+    let archive = zip.Archive.from_bytes_with(bytes.view_of(), opts) catch { e =>
+        fail make_err("invalid_zip", fmt_zip_err(e))
+    }
+    verify_all_entries(archive, opts)?
+    let doc_path = resolve_main_document_path(archive, opts)?
+    let doc_xml = archive.bytes(doc_path, opts) catch { e =>
+        fail make_err("missing_document_xml", "failed to extract $doc_path: ${fmt_zip_err(e)}")
+    }
+    let parts = read_comments_parts(archive, doc_path, opts)?
+    let patched = docx_mcp.comments.add_comments(
+        doc_xml.view_of(),
+        parts.comments_xml.view_of(),
+        parts.comments_ext_xml.view_of(),
+        author,
+        iso_date,
+        requests,
+    ) catch { e =>
+        fail make_err(e.code, e.message)
+    }
+    check_no_new_validation_errors(doc_path, doc_xml.view_of(), patched.doc_xml.view_of())?
+    let replacements = build_comments_replacements(
+        archive,
+        doc_path,
+        doc_xml.view_of(),
+        parts,
+        move patched.doc_xml,
+        move patched.comments_xml,
+        move patched.comments_ext_xml,
+        opts,
+    )?
+    let (out_bytes, untouched) = rebuild_docx_with_replacements(move archive, replacements)?
+    write_new_file(output_path, out_bytes.view_of())?
+    CommentsWriteResult {
+        output_path: output_path.clone(),
+        comment_ids: move patched.comment_ids,
+        date: move patched.date,
+        untouched_entries: untouched,
+    }
+}
+
+/// Replace text or delete an existing comment authored by `author` in a copy of a `.docx` file
+/// using a single read of the input archive and exclusive creation of `output_path`.
+pub fn edit_comment_file(
+    path: str,
+    output_path: str,
+    comment_id: str,
+    author: str,
+    iso_date: str,
+    action: str,
+    new_text: Option<str>,
+) -> CommentsWriteResult needs { std.sys.Fs } fails { IoError } {
+    check_output_path(path, output_path)?
+
+    let bytes = std.sys.Fs.read(path) catch { e =>
+        fail make_err("io_error", "failed to read '$path': $e")
+    }
+    let opts = zip.Options.default()
+    let archive = zip.Archive.from_bytes_with(bytes.view_of(), opts) catch { e =>
+        fail make_err("invalid_zip", fmt_zip_err(e))
+    }
+    verify_all_entries(archive, opts)?
+    let doc_path = resolve_main_document_path(archive, opts)?
+    let doc_xml = archive.bytes(doc_path, opts) catch { e =>
+        fail make_err("missing_document_xml", "failed to extract $doc_path: ${fmt_zip_err(e)}")
+    }
+    let parts = read_comments_parts(archive, doc_path, opts)?
+    let patched = docx_mcp.comments.edit_comment(
+        doc_xml.view_of(),
+        parts.comments_xml.view_of(),
+        parts.comments_ext_xml.view_of(),
+        comment_id,
+        author,
+        iso_date,
+        action,
+        new_text,
+    ) catch { e =>
+        fail make_err(e.code, e.message)
+    }
+    check_no_new_validation_errors(doc_path, doc_xml.view_of(), patched.doc_xml.view_of())?
+    let replacements = build_comments_replacements(
+        archive,
+        doc_path,
+        doc_xml.view_of(),
+        parts,
+        move patched.doc_xml,
+        move patched.comments_xml,
+        move patched.comments_ext_xml,
+        opts,
+    )?
+    if !patched.deleted_para_id.is_empty() {
+        let (ids_path, ids_exists, ids_xml) = read_optional_part(
+            archive,
+            doc_path,
+            COMMENTS_IDS_REL_TYPE,
+            "word/commentsIds.xml",
+            opts,
+        )?
+        let (ext_path, ext_exists, ext_xml) = read_optional_part(
+            archive,
+            doc_path,
+            COMMENTS_EXTENSIBLE_REL_TYPE,
+            "word/commentsExtensible.xml",
+            opts,
+        )?
+        if ids_exists || ext_exists {
+            let (new_ids_opt, new_ext_opt) = docx_mcp.comments.remove_modern_comment_metadata(
+                ids_xml.view_of(),
+                ext_xml.view_of(),
+                patched.deleted_para_id,
+            )
+            if move new_ids_opt is .Some(new_ids) {
+                if !bytes_equal(ids_xml.view_of(), new_ids.view_of()) {
+                    replacements.push(ZipReplacement { path: ids_path, bytes: move new_ids })
+                }
+            }
+            if move new_ext_opt is .Some(new_ext) {
+                if !bytes_equal(ext_xml.view_of(), new_ext.view_of()) {
+                    replacements.push(ZipReplacement { path: ext_path, bytes: move new_ext })
+                }
+            }
+        }
+    }
+    let (out_bytes, untouched) = rebuild_docx_with_replacements(move archive, replacements)?
+    write_new_file(output_path, out_bytes.view_of())?
+    CommentsWriteResult {
+        output_path: output_path.clone(),
+        comment_ids: move patched.comment_ids,
+        date: move patched.date,
+        untouched_entries: untouched,
+    }
+}
+
+/// List all open top-level Track Changes from a `.docx` file.
+pub fn list_changes_file(path: str) -> Vec<docx_mcp.revisions.TrackedChangeInfo> needs { std.sys.Fs } fails { IoError } {
+    let doc_xml = read_document_xml(path)?
+    docx_mcp.revisions.list_changes(doc_xml.view_of()) catch { e =>
+        fail make_err(e.code, e.message)
+    }
+}
+
+/// Update (replace `after` text) or revert an existing Track Change authored by `author` in a
+/// copy of a `.docx` file using a single read of the input archive and exclusive creation of `output_path`.
+pub fn update_change_file(
+    path: str,
+    output_path: str,
+    change_id: str,
+    author: str,
+    iso_date: str,
+    action: str,
+    new_after: Option<str>,
+) -> UpdateChangeWriteResult needs { std.sys.Fs } fails { IoError } {
+    check_output_path(path, output_path)?
+
+    let bytes = std.sys.Fs.read(path) catch { e =>
+        fail make_err("io_error", "failed to read '$path': $e")
+    }
+    let opts = zip.Options.default()
+    let archive = zip.Archive.from_bytes_with(bytes.view_of(), opts) catch { e =>
+        fail make_err("invalid_zip", fmt_zip_err(e))
+    }
+    verify_all_entries(archive, opts)?
+    let doc_path = resolve_main_document_path(archive, opts)?
+    let doc_xml = archive.bytes(doc_path, opts) catch { e =>
+        fail make_err("missing_document_xml", "failed to extract $doc_path: ${fmt_zip_err(e)}")
+    }
+    let updated = docx_mcp.revisions.update_change(
+        doc_xml.view_of(),
+        change_id,
+        author,
+        iso_date,
+        action,
+        new_after,
+    ) catch { e =>
+        fail make_err(e.code, e.message)
+    }
+    check_no_new_validation_errors(doc_path, doc_xml.view_of(), updated.xml_bytes.view_of())?
+    let (out_bytes, untouched) = rebuild_docx_from_archive(move archive, doc_path, updated.xml_bytes.view_of())?
+    write_new_file(output_path, out_bytes.view_of())?
+    UpdateChangeWriteResult {
+        output_path: output_path.clone(),
+        change_id: updated.change_id,
+        action: updated.action,
+        revision_ids: updated.revision_ids,
+        date: updated.date,
+        untouched_entries: untouched,
+    }
+}
+
+/// Resolve the root comment ID for comment index `idx` by walking `parent_id` links with a cycle guard.
+fn find_root_comment_idx(comments: Vec<docx_mcp.comments.CommentInfo>, idx: u64) -> u64 {
+    let cur = idx
+    let steps: u64 = 0
+    while steps < comments.len() {
+        match comments[cur].parent_id {
+            .None => return cur,
+            .Some(pid) => {
+                let parent_idx: Option<u64> = .None
+                for j in 0..comments.len() {
+                    if comments[j].id == pid {
+                        parent_idx = .Some(j)
+                        break
+                    }
+                }
+                match parent_idx {
+                    .Some(pj) => {
+                        if pj == cur { return cur }
+                        cur = pj
+                    }
+                    .None => return cur,
+                }
+            }
+        }
+        steps += 1
+    }
+    cur
+}
+
+/// Read combined feedback from `path`: comment threads, user comments, open Track Changes,
+/// and (when `previous_path` is provided) dispositions of previously proposed changes.
+pub fn read_feedback_file(
+    path: str,
+    previous_path: Option<str>,
+    agent_author: Option<str>,
+) -> FeedbackReport needs { std.sys.Fs } fails { IoError } {
+    if path.trim().is_empty() {
+        fail make_err("invalid_path", "path must be non-empty")
+    }
+    let bytes = std.sys.Fs.read(path) catch { e =>
+        fail make_err("io_error", "failed to read '$path': $e")
+    }
+    let opts = zip.Options.default()
+    let archive = zip.Archive.from_bytes_with(bytes.view_of(), opts) catch { e =>
+        fail make_err("invalid_zip", fmt_zip_err(e))
+    }
+    let doc_path = resolve_main_document_path(archive, opts)?
+    let doc_xml = archive.bytes(doc_path, opts) catch { e =>
+        fail make_err("missing_document_xml", "failed to extract $doc_path: ${fmt_zip_err(e)}")
+    }
+    let parts = read_comments_parts(archive, doc_path, opts)?
+    let comments = docx_mcp.comments.read_comments(
+        doc_xml.view_of(),
+        parts.comments_xml.view_of(),
+        parts.comments_ext_xml.view_of(),
+    ) catch { e =>
+        fail make_err(e.code, e.message)
+    }
+    let open_changes = docx_mcp.revisions.list_changes(doc_xml.view_of()) catch { e =>
+        fail make_err(e.code, e.message)
+    }
+
+    let eff_author: str = match agent_author {
+        .Some(a) => a.clone(),
+        .None => "",
+    }
+
+    // Partition comments into root threads (pairing each root with all descendants in order).
+    let root_indices: Vec<u64> = []
+    for i in 0..comments.len() {
+        if find_root_comment_idx(comments, i) == i {
+            root_indices.push(i)
+        }
+    }
+
+    let agent_comment_threads: Vec<CommentThread> = []
+    for ri in 0..root_indices.len() {
+        let root_i = root_indices[ri]
+        let root = comments[root_i]
+        let replies: Vec<docx_mcp.comments.CommentInfo> = []
+        for ci in 0..comments.len() {
+            if ci != root_i && find_root_comment_idx(comments, ci) == root_i {
+                replies.push(comments[ci].clone())
+            }
+        }
+        let include = if eff_author.is_empty() {
+            replies.len() > 0 || root.done
+        } else {
+            let has_agent_reply = for rpi in 0..replies.len() {
+                if replies[rpi].author == eff_author {
+                    break true
+                }
+            } else {
+                false
+            }
+            root.author == eff_author || has_agent_reply
+        }
+        if include {
+            agent_comment_threads.push(CommentThread {
+                root: root.clone(),
+                replies,
+                done: root.done,
+                paragraph_index: root.paragraph_index,
+                anchor_text: root.anchor_text.clone(),
+            })
+        }
+    }
+
+    let user_comments: Vec<docx_mcp.comments.CommentInfo> = []
+    for i in 0..comments.len() {
+        if eff_author.is_empty() || comments[i].author != eff_author {
+            user_comments.push(comments[i].clone())
+        }
+    }
+
+    let open_agent_changes: Vec<docx_mcp.revisions.TrackedChangeInfo> = []
+    for i in 0..open_changes.len() {
+        if eff_author.is_empty() || open_changes[i].author == eff_author {
+            open_agent_changes.push(open_changes[i].clone())
+        }
+    }
+
+    let previous_change_dispositions: Vec<docx_mcp.revisions.ChangeDisposition> = match previous_path {
+        .Some(prev) => {
+            let prev_xml = read_document_xml(prev)?
+            docx_mcp.revisions.compare_change_dispositions(
+                prev_xml.view_of(),
+                doc_xml.view_of(),
+                eff_author,
+            ) catch { e =>
+                fail make_err(e.code, e.message)
+            }
+        }
+        .None => [],
+    }
+
+    FeedbackReport {
+        agent_author: eff_author,
+        agent_comment_threads,
+        user_comments,
+        open_agent_changes,
+        previous_change_dispositions,
+    }
+}
+
+/// Validate a `.docx` file's ZIP container, CRC-32/sizes of every entry, required OPC parts,
+/// `_rels/.rels` `officeDocument` resolution, and OOXML invariants on the main document part.
+pub fn validate_docx_bytes(bytes: [u8]) -> DocxValidationReport {
+    let errors: Vec<str> = []
+    let warnings: Vec<str> = []
+    let empty_doc = docx_mcp.ooxml.ValidationReport {
+        valid: false,
+        errors: [],
+        warnings: [],
+        paragraph_count: 0,
+        bookmark_count: 0,
+        field_count: 0,
+        zotero_field_count: 0,
+        revision_count: 0,
+    }
+    let opts = zip.Options.default()
+    let arch_res: Result<zip.Archive, zip.Error> = try { zip.Archive.from_bytes_with(bytes, opts)? }
+    let archive = match arch_res {
+        .Ok(a) => a,
+        .Err(e) => {
+            errors.push("invalid_zip: ${fmt_zip_err(e)}")
+            return DocxValidationReport {
+                valid: false,
+                entry_count: 0,
+                errors,
+                warnings,
+                document: empty_doc,
+            }
+        }
+    }
+
+    let entries = archive.entries()
+    let count = entries.len()
+    let has_content_types = false
+    let has_root_rels = false
+    let has_valid_rels = false
+    let rels_bytes: Vec<u8> = []
+    let failed_entries: Vec<str> = []
+
+    for i in 0..count {
+        let name = entries[i].path.clone()
+        let dec_res: Result<Vec<u8>, zip.Error> = try { archive.bytes_at(i, opts)? }
+        let decoded = match dec_res {
+            .Ok(b) => b,
+            .Err(e) => {
+                errors.push("entry '$name' failed verification: ${fmt_zip_err(e)}")
+                failed_entries.push(name)
+                continue
+            }
+        }
+        if name == "[Content_Types].xml" {
+            has_content_types = true
+        } else if name == "_rels/.rels" {
+            has_root_rels = true
+            has_valid_rels = true
+            rels_bytes = decoded
+        }
+    }
+
+    if !has_content_types {
+        errors.push("missing required OPC part: [Content_Types].xml")
+    }
+    if !has_root_rels {
+        if !failed_entries.contains("_rels/.rels") {
+            errors.push("missing required OPC part: _rels/.rels")
+        }
+        return DocxValidationReport {
+            valid: false,
+            entry_count: count,
+            errors,
+            warnings,
+            document: empty_doc,
+        }
+    }
+    if !has_valid_rels {
+        return DocxValidationReport {
+            valid: false,
+            entry_count: count,
+            errors,
+            warnings,
+            document: empty_doc,
+        }
+    }
+
+    let rel_res: Result<Option<str>, IoError> = try { find_rel_target(rels_bytes.view_of(), OFFICE_DOC_REL_TYPE, "")? }
+    let doc_path = match rel_res {
+        .Err(e) => {
+            errors.push("${e.code}: ${e.message}")
+            return DocxValidationReport {
+                valid: false,
+                entry_count: count,
+                errors,
+                warnings,
+                document: empty_doc,
+            }
+        }
+        .Ok(.None) => {
+            errors.push("missing officeDocument relationship in _rels/.rels")
+            return DocxValidationReport {
+                valid: false,
+                entry_count: count,
+                errors,
+                warnings,
+                document: empty_doc,
+            }
+        }
+        .Ok(.Some(p)) => p,
+    }
+
+    if archive.find(doc_path).is_none() {
+        errors.push("missing required OPC part: $doc_path")
+        return DocxValidationReport {
+            valid: false,
+            entry_count: count,
+            errors,
+            warnings,
+            document: empty_doc,
+        }
+    }
+    if failed_entries.contains(doc_path) {
+        return DocxValidationReport {
+            valid: false,
+            entry_count: count,
+            errors,
+            warnings,
+            document: empty_doc,
+        }
+    }
+    let doc_res: Result<Vec<u8>, zip.Error> = try { archive.bytes(doc_path, opts)? }
+    let doc_bytes = match doc_res {
+        .Ok(b) => b,
+        .Err(e) => {
+            errors.push("entry '$doc_path' failed verification: ${fmt_zip_err(e)}")
+            return DocxValidationReport {
+                valid: false,
+                entry_count: count,
+                errors,
+                warnings,
+                document: empty_doc,
+            }
+        }
+    }
+
+    let doc_report = docx_mcp.ooxml.validate_document(doc_bytes.view_of())
+    for i in 0..doc_report.errors.len() {
+        errors.push(doc_report.errors[i].clone())
+    }
+    for i in 0..doc_report.warnings.len() {
+        warnings.push(doc_report.warnings[i].clone())
+    }
+
+    DocxValidationReport {
+        valid: errors.len() == 0 && doc_report.valid,
+        entry_count: count,
+        errors,
+        warnings,
+        document: doc_report,
+    }
+}
+
+/// Validate a `.docx` file on disk.
+pub fn validate_docx(path: str) -> DocxValidationReport needs { std.sys.Fs } {
+    if path.trim().is_empty() {
+        return DocxValidationReport {
+            valid: false,
+            entry_count: 0,
+            errors: ["invalid_path: path must be non-empty"],
+            warnings: [],
+            document: docx_mcp.ooxml.ValidationReport {
+                valid: false,
+                errors: [],
+                warnings: [],
+                paragraph_count: 0,
+                bookmark_count: 0,
+                field_count: 0,
+                zotero_field_count: 0,
+                revision_count: 0,
+            },
+        }
+    }
+    let bytes = std.sys.Fs.read(path) catch { e =>
+        return DocxValidationReport {
+            valid: false,
+            entry_count: 0,
+            errors: ["io_error: failed to read '$path': $e"],
+            warnings: [],
+            document: docx_mcp.ooxml.ValidationReport {
+                valid: false,
+                errors: [],
+                warnings: [],
+                paragraph_count: 0,
+                bookmark_count: 0,
+                field_count: 0,
+                zotero_field_count: 0,
+                revision_count: 0,
+            },
+        }
+    }
+    validate_docx_bytes(bytes.view_of())
+}

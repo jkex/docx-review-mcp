@@ -1,0 +1,542 @@
+fn comments_sample_doc_xml() -> str {
+    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body><w:p w14:paraId="00000001"><w:r><w:t xml:space="preserve">Intro </w:t></w:r><w:commentRangeStart w:id="1"/><w:r><w:t xml:space="preserve">key claim</w:t></w:r><w:commentRangeEnd w:id="1"/><w:r><w:rPr><w:rStyle w:val="CommentReference"/></w:rPr><w:commentReference w:id="1"/></w:r><w:commentRangeStart w:id="2"/><w:commentRangeEnd w:id="2"/><w:r><w:commentReference w:id="2"/></w:r><w:r><w:t xml:space="preserve"> end.</w:t></w:r></w:p><w:p w14:paraId="00000002"><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">Bold </w:t></w:r><w:proofErr w:type="spellStart"/><w:r><w:rPr><w:i/></w:rPr><w:t>phrase</w:t></w:r><w:proofErr w:type="spellEnd"/><w:r><w:t xml:space="preserve"> in paragraph two.</w:t></w:r></w:p><w:p w14:paraId="00000003"><w:r><w:t xml:space="preserve">Claim </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_ITEM CSL_CITATION {"citationItems":[{"id":"k1"}]} </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>(Smith, 2024)</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t xml:space="preserve"> done.</w:t></w:r></w:p><w:p w14:paraId="00000004"><w:r><w:t xml:space="preserve">Dup dup dup.</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#
+}
+
+fn comments_sample_xml() -> str {
+    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w:comment w:id="1" w:author="Alice Smith" w:date="2026-12-27T10:00:00Z" w:initials="AS"><w:p w14:paraId="10000001"><w:r><w:t xml:space="preserve">Please clarify this.</w:t></w:r></w:p></w:comment><w:comment w:id="2" w:author="Bob" w:date="2026-12-27T11:00:00Z" w:initials="B"><w:p w14:paraId="10000002"><w:r><w:t xml:space="preserve">Line one</w:t></w:r><w:r><w:br/></w:r><w:r><w:t xml:space="preserve">Line two</w:t></w:r></w:p></w:comment></w:comments>"#
+}
+
+fn comments_sample_ext_xml() -> str {
+    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w15:commentsEx xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml"><w15:commentEx w15:paraId="10000001" w15:done="1"/><w15:commentEx w15:paraId="10000002" w15:paraIdParent="10000001" w15:done="0"/></w15:commentsEx>"#
+}
+
+fn comments_plain_doc_xml() -> str {
+    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w:body><w:p w14:paraId="00000001"><w:r><w:t xml:space="preserve">Hello world example.</w:t></w:r></w:p><w:p w14:paraId="00000002"><w:r><w:t xml:space="preserve">Second paragraph text.</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#
+}
+
+test "read_comments returns empty vec when comments_xml is empty" {
+    let doc = std.bytes.of_str(comments_plain_doc_xml())
+    let items = docx_mcp.comments.read_comments(doc.view_of(), [], [])?
+    assert items.len() == 0
+}
+
+test "read_comments extracts threading, done, anchor_text, paragraph_index, and multiline text" {
+    let doc = std.bytes.of_str(comments_sample_doc_xml())
+    let cm = std.bytes.of_str(comments_sample_xml())
+    let ext = std.bytes.of_str(comments_sample_ext_xml())
+    let items = docx_mcp.comments.read_comments(doc.view_of(), cm.view_of(), ext.view_of())?
+    assert items.len() == 2
+
+    assert items[0].id == "1"
+    assert items[0].author == "Alice Smith"
+    assert items[0].initials == "AS"
+    assert items[0].text == "Please clarify this."
+    assert items[0].para_id == "10000001"
+    assert items[0].parent_id is .None
+    assert items[0].done
+    assert items[0].paragraph_index is .Some(0)
+    assert items[0].anchor_text == "key claim"
+
+    assert items[1].id == "2"
+    assert items[1].author == "Bob"
+    assert items[1].text == "Line one\nLine two"
+    assert items[1].para_id == "10000002"
+    assert items[1].parent_id is .Some("1")
+    assert !items[1].done
+    assert items[1].paragraph_index is .Some(0)
+    assert items[1].anchor_text == ""
+}
+
+test "add_comments creates fresh comments.xml when none exists and splits runs preserving rPr" {
+    let doc = std.bytes.of_str(comments_plain_doc_xml())
+    let reqs: Vec<docx_mcp.comments.AddCommentRequest> = [
+        docx_mcp.comments.AddCommentRequest {
+            paragraph_index: .Some(0),
+            anchor_text: .Some("world"),
+            text: "First line\nSecond & <line>",
+        },
+    ]
+    let res = docx_mcp.comments.add_comments(doc.view_of(), [], [], "Jane Doe", "2026-12-28T10:00:00Z", reqs)?
+    assert res.comment_ids.len() == 1
+    assert res.comment_ids[0] == 1
+    assert res.comments_ext_xml is .None
+    assert res.date == "2026-12-28T10:00:00Z"
+
+    let out_doc = std.text.from_utf8(res.doc_xml)?
+    let out_cm = std.text.from_utf8(res.comments_xml)?
+    assert out_doc.contains("<w:commentRangeStart w:id=\"1\"/>")
+    assert out_doc.contains("<w:t xml:space=\"preserve\">world</w:t>")
+    assert out_doc.contains("<w:commentRangeEnd w:id=\"1\"/><w:r><w:commentReference w:id=\"1\"/></w:r>")
+    assert out_cm.contains("xmlns:w14=\"http://schemas.microsoft.com/office/word/2010/wordml\"")
+    assert out_cm.contains("xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\"")
+    assert out_cm.contains("mc:Ignorable=\"w14\"")
+    assert out_cm.contains("<w:r><w:br/></w:r>")
+    assert out_cm.contains("Second &amp; &lt;line&gt;")
+
+    let read_back = docx_mcp.comments.read_comments(res.doc_xml.view_of(), res.comments_xml.view_of(), [])?
+    assert read_back.len() == 1
+    assert read_back[0].id == "1"
+    assert read_back[0].author == "Jane Doe"
+    assert read_back[0].initials == "JD"
+    assert read_back[0].text == "First line\nSecond & <line>"
+    assert read_back[0].paragraph_index is .Some(0)
+    assert read_back[0].anchor_text == "world"
+    assert !read_back[0].para_id.is_empty()
+
+    let v = docx_mcp.ooxml.validate_document(res.doc_xml.view_of())
+    assert v.valid
+}
+
+test "add_comments on existing comments.xml + commentsExtended.xml allocates unique ids and handles threaded reply" {
+    let doc = std.bytes.of_str(comments_sample_doc_xml())
+    let cm = std.bytes.of_str(comments_sample_xml())
+    let ext = std.bytes.of_str(comments_sample_ext_xml())
+    let reqs: Vec<docx_mcp.comments.AddCommentRequest> = [
+        docx_mcp.comments.AddCommentRequest {
+            paragraph_index: .Some(1),
+            anchor_text: .Some("Bold phrase"),
+            text: "New anchored note",
+        },
+        docx_mcp.comments.AddCommentRequest {
+            reply_to_comment_id: .Some("1"),
+            text: "Threaded reply to Alice",
+        },
+    ]
+    let res = docx_mcp.comments.add_comments(doc.view_of(), cm.view_of(), ext.view_of(), "Reviewer", "2026-12-28T11:00:00Z", reqs)?
+    assert res.comment_ids.len() == 2
+    assert res.comment_ids[0] == 3
+    assert res.comment_ids[1] == 4
+    assert res.comments_ext_xml is .Some(_)
+    let out_ext_bytes = res.comments_ext_xml ?? []
+    let out_ext = std.text.from_utf8(out_ext_bytes)?
+    assert out_ext.contains("w15:paraIdParent=\"10000001\"")
+    assert out_ext.contains("w15:done=\"0\"")
+
+    let out_doc = std.text.from_utf8(res.doc_xml)?
+    assert out_doc.contains("<w:rPr><w:b/></w:rPr><w:t xml:space=\"preserve\">Bold </w:t>")
+    assert out_doc.contains("<w:rPr><w:i/></w:rPr><w:t xml:space=\"preserve\">phrase</w:t>")
+
+    let items = docx_mcp.comments.read_comments(res.doc_xml.view_of(), res.comments_xml.view_of(), out_ext_bytes.view_of())?
+    assert items.len() == 4
+    assert items[2].id == "3"
+    assert items[2].parent_id is .None
+    assert items[2].paragraph_index is .Some(1)
+    assert items[2].anchor_text == "Bold phrase"
+    assert items[2].para_id != "10000001"
+    assert items[2].para_id != "10000002"
+
+    assert items[3].id == "4"
+    assert items[3].parent_id is .Some("1")
+    assert items[3].text == "Threaded reply to Alice"
+    assert items[3].para_id != items[2].para_id
+    assert items[3].paragraph_index is .Some(0)
+
+    assert docx_mcp.ooxml.validate_document(res.doc_xml.view_of()).valid
+}
+
+test "add_comments rejects barrier crossing, ambiguous anchor, missing reply parent, and forbidden control chars" {
+    let doc = std.bytes.of_str(comments_sample_doc_xml())
+    let cm = std.bytes.of_str(comments_sample_xml())
+    let ext = std.bytes.of_str(comments_sample_ext_xml())
+
+    let err_barrier: Result<docx_mcp.comments.CommentsPatchResult, docx_mcp.comments.CommentError> = try {
+        docx_mcp.comments.add_comments(doc.view_of(), cm.view_of(), ext.view_of(), "Rev", "2026-12-28T11:00:00Z", [
+            docx_mcp.comments.AddCommentRequest { paragraph_index: .Some(2), anchor_text: .Some("Claim (Smith, 2024)"), text: "nope" },
+        ])?
+    }
+    assert err_barrier is .Err(e) && e.code == "barrier_crossing"
+
+    let err_amb: Result<docx_mcp.comments.CommentsPatchResult, docx_mcp.comments.CommentError> = try {
+        docx_mcp.comments.add_comments(doc.view_of(), cm.view_of(), ext.view_of(), "Rev", "2026-12-28T11:00:00Z", [
+            docx_mcp.comments.AddCommentRequest { paragraph_index: .Some(3), anchor_text: .Some("dup"), text: "nope" },
+        ])?
+    }
+    assert err_amb is .Err(e) && e.code == "ambiguous_match"
+
+    let err_parent: Result<docx_mcp.comments.CommentsPatchResult, docx_mcp.comments.CommentError> = try {
+        docx_mcp.comments.add_comments(doc.view_of(), cm.view_of(), ext.view_of(), "Rev", "2026-12-28T11:00:00Z", [
+            docx_mcp.comments.AddCommentRequest { reply_to_comment_id: .Some("999"), text: "orphan" },
+        ])?
+    }
+    assert err_parent is .Err(e) && e.code == "comment_not_found"
+
+    let err_ctrl: Result<docx_mcp.comments.CommentsPatchResult, docx_mcp.comments.CommentError> = try {
+        docx_mcp.comments.add_comments(doc.view_of(), cm.view_of(), ext.view_of(), "Rev", "2026-12-28T11:00:00Z", [
+            docx_mcp.comments.AddCommentRequest { paragraph_index: .Some(3), anchor_text: .Some("Dup"), text: "bad\u{0007}text" },
+        ])?
+    }
+    assert err_ctrl is .Err(e) && e.code == "forbidden_control_char"
+}
+
+test "edit_comment replace preserves w14:paraId, initials, and author while updating date and text" {
+    let doc = std.bytes.of_str(comments_sample_doc_xml())
+    let cm = std.bytes.of_str(comments_sample_xml())
+    let ext = std.bytes.of_str(comments_sample_ext_xml())
+
+    let res = docx_mcp.comments.edit_comment(
+        doc.view_of(),
+        cm.view_of(),
+        ext.view_of(),
+        "2",
+        "Bob",
+        "2026-12-28T12:00:00Z",
+        "replace",
+        .Some("Updated line 1\nUpdated line 2"),
+    )?
+    assert res.comment_ids.len() == 1
+    assert res.comment_ids[0] == 2
+    assert res.comments_ext_xml is .Some(_)
+    let out_ext = res.comments_ext_xml ?? []
+    let items = docx_mcp.comments.read_comments(res.doc_xml.view_of(), res.comments_xml.view_of(), out_ext.view_of())?
+    assert items.len() == 2
+    assert items[1].id == "2"
+    assert items[1].author == "Bob"
+    assert items[1].initials == "B"
+    assert items[1].date == "2026-12-28T12:00:00Z"
+    assert items[1].para_id == "10000002"
+    assert items[1].parent_id is .Some("1")
+    assert items[1].text == "Updated line 1\nUpdated line 2"
+}
+
+test "edit_comment delete removes range start/end/ref and commentEx, and enforces author_mismatch and has_replies" {
+    let doc = std.bytes.of_str(comments_sample_doc_xml())
+    let cm = std.bytes.of_str(comments_sample_xml())
+    let ext = std.bytes.of_str(comments_sample_ext_xml())
+
+    // Ownership refusal.
+    let err_author: Result<docx_mcp.comments.CommentsPatchResult, docx_mcp.comments.CommentError> = try {
+        docx_mcp.comments.edit_comment(doc.view_of(), cm.view_of(), ext.view_of(), "1", "Bob", "2026-12-28T12:00:00Z", "delete", .None)?
+    }
+    assert err_author is .Err(e) && e.code == "author_mismatch"
+
+    // Cannot delete comment 1 because comment 2 is a reply to it.
+    let err_replies: Result<docx_mcp.comments.CommentsPatchResult, docx_mcp.comments.CommentError> = try {
+        docx_mcp.comments.edit_comment(doc.view_of(), cm.view_of(), ext.view_of(), "1", "Alice Smith", "2026-12-28T12:00:00Z", "delete", .None)?
+    }
+    assert err_replies is .Err(e) && e.code == "has_replies"
+
+    // Deleting reply comment 2 succeeds and removes rangeStart/End/Ref + commentEx.
+    let res2 = docx_mcp.comments.edit_comment(doc.view_of(), cm.view_of(), ext.view_of(), "2", "Bob", "2026-12-28T12:00:00Z", "delete", .None)?
+    assert res2.comments_ext_xml is .Some(_)
+    let out_ext2 = res2.comments_ext_xml ?? []
+    let out_doc2 = std.text.from_utf8(res2.doc_xml)?
+    let out_ext2_str = std.text.from_utf8(out_ext2)?
+    assert !out_doc2.contains("w:commentRangeStart w:id=\"2\"")
+    assert !out_doc2.contains("w:commentRangeEnd w:id=\"2\"")
+    assert !out_doc2.contains("w:commentReference w:id=\"2\"")
+    assert !out_ext2_str.contains("w15:paraId=\"10000002\"")
+    assert out_doc2.contains("w:commentRangeStart w:id=\"1\"")
+
+    // Now Alice can delete comment 1 (and its enclosing <w:r> with <w:rStyle w:val="CommentReference"/> is removed).
+    let res1 = docx_mcp.comments.edit_comment(res2.doc_xml.view_of(), res2.comments_xml.view_of(), out_ext2.view_of(), "1", "Alice Smith", "2026-12-28T12:05:00Z", "delete", .None)?
+    assert res1.comments_ext_xml is .Some(_)
+    let out_ext1 = res1.comments_ext_xml ?? []
+    let out_doc1 = std.text.from_utf8(res1.doc_xml)?
+    assert !out_doc1.contains("w:commentRangeStart w:id=\"1\"")
+    assert !out_doc1.contains("w:commentRangeEnd w:id=\"1\"")
+    assert !out_doc1.contains("w:commentReference w:id=\"1\"")
+    assert !out_doc1.contains("CommentReference")
+    let remaining = docx_mcp.comments.read_comments(res1.doc_xml.view_of(), res1.comments_xml.view_of(), out_ext1.view_of())?
+    assert remaining.len() == 0
+    assert docx_mcp.ooxml.validate_document(res1.doc_xml.view_of()).valid
+}
+
+test "edit_comment delete keeps enclosing run when it has other content" {
+    let doc_str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:commentRangeStart w:id="5"/><w:r><w:t>Keep me</w:t><w:commentReference w:id="5"/></w:r><w:commentRangeEnd w:id="5"/></w:p></w:body></w:document>"#
+    let cm_str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:comment w:id="5" w:author="Me" w:date="2026-12-28T00:00:00Z" w:initials="M"><w:p><w:r><w:t>Note</w:t></w:r></w:p></w:comment></w:comments>"#
+    let res = docx_mcp.comments.edit_comment(
+        std.bytes.of_str(doc_str).view_of(),
+        std.bytes.of_str(cm_str).view_of(),
+        [],
+        "5",
+        "Me",
+        "2026-12-28T12:00:00Z",
+        "delete",
+        .None,
+    )?
+    let out_doc = std.text.from_utf8(res.doc_xml)?
+    assert out_doc.contains("<w:r><w:t>Keep me</w:t></w:r>")
+    assert !out_doc.contains("commentReference")
+    assert docx_mcp.ooxml.validate_document(res.doc_xml.view_of()).valid
+}
+
+test "ensure_comments_content_type adds override once and preserves existing" {
+    let ct = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#
+    let updated = docx_mcp.comments.ensure_comments_content_type(std.bytes.of_str(ct).view_of())
+    let updated_str = std.text.from_utf8(updated)?
+    assert updated_str.contains("<Override PartName=\"/word/comments.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml\"/>")
+
+    // Idempotent second call.
+    let updated2 = docx_mcp.comments.ensure_comments_content_type(updated.view_of())
+    let updated2_str = std.text.from_utf8(updated2)?
+    assert updated2_str == updated_str
+}
+
+test "ensure_comments_rel creates minimal rels when empty and appends unique rId idempotently" {
+    let created = docx_mcp.comments.ensure_comments_rel([])
+    let created_str = std.text.from_utf8(created)?
+    assert created_str.contains("Id=\"rId1\"")
+    assert created_str.contains("Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments\"")
+    assert created_str.contains("Target=\"/word/comments.xml\"")
+
+    let rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/><Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/></Relationships>"#
+    let updated = docx_mcp.comments.ensure_comments_rel(std.bytes.of_str(rels).view_of())
+    let updated_str = std.text.from_utf8(updated)?
+    assert updated_str.contains("Id=\"rId2\"")
+    assert updated_str.contains("Target=\"/word/comments.xml\"")
+
+    // Idempotent second call.
+    let updated2 = docx_mcp.comments.ensure_comments_rel(updated.view_of())
+    let updated2_str = std.text.from_utf8(updated2)?
+    assert updated2_str == updated_str
+}
+
+test "add_comments handles self-closing roots, same-run multiple anchors, and max w:id across both docs" {
+    let doc_str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:bookmarkStart w:id="10" w:name="bm"/><w:bookmarkEnd w:id="10"/><w:r><w:t xml:space="preserve">Alpha beta gamma delta.</w:t></w:r></w:p></w:body></w:document>"#
+    let cm_str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>"#
+    let ext_str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w15:commentsEx xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml"/>"#
+    let res = docx_mcp.comments.add_comments(
+        std.bytes.of_str(doc_str).view_of(),
+        std.bytes.of_str(cm_str).view_of(),
+        std.bytes.of_str(ext_str).view_of(),
+        "Editor",
+        "2026-12-28T13:00:00Z",
+        [
+            docx_mcp.comments.AddCommentRequest { paragraph_index: .Some(0), anchor_text: .Some("Alpha"), text: "First" },
+            docx_mcp.comments.AddCommentRequest { paragraph_index: .Some(0), anchor_text: .Some("gamma"), text: "Second" },
+        ],
+    )?
+    assert res.comment_ids.len() == 2
+    assert res.comment_ids[0] == 11
+    assert res.comment_ids[1] == 12
+    assert res.comments_ext_xml is .Some(_)
+    let out_ext = res.comments_ext_xml ?? []
+    let out_cm = std.text.from_utf8(res.comments_xml)?
+    assert out_cm.contains("xmlns:w14=\"http://schemas.microsoft.com/office/word/2010/wordml\"")
+    assert out_cm.contains("</w:comments>")
+    let items = docx_mcp.comments.read_comments(res.doc_xml.view_of(), res.comments_xml.view_of(), out_ext.view_of())?
+    assert items.len() == 2
+    assert items[0].id == "11"
+    assert items[0].anchor_text == "Alpha"
+    assert items[1].id == "12"
+    assert items[1].anchor_text == "gamma"
+    assert docx_mcp.ooxml.validate_document(res.doc_xml.view_of()).valid
+}
+
+test "read_comments picks last w:p paraId and handles missing paraId" {
+    let doc_str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Text</w:t></w:r></w:p></w:body></w:document>"#
+    let cm_str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w:comment w:id="1" w:author="A" w:date="2026-12-28T00:00:00Z" w:initials="A"><w:p w14:paraId="AAAA0001"><w:r><w:t>Para 1</w:t></w:r></w:p><w:p w14:paraId="AAAA0002"><w:r><w:t>Para 2</w:t></w:r></w:p></w:comment><w:comment w:id="2" w:author="B" w:date="2026-12-28T00:00:00Z" w:initials="B"><w:p><w:r><w:t>No paraId</w:t></w:r></w:p></w:comment></w:comments>"#
+    let ext_str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w15:commentsEx xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml"><w15:commentEx w15:paraId="AAAA0002" w15:done="1"/></w15:commentsEx>"#
+    let items = docx_mcp.comments.read_comments(
+        std.bytes.of_str(doc_str).view_of(),
+        std.bytes.of_str(cm_str).view_of(),
+        std.bytes.of_str(ext_str).view_of(),
+    )?
+    assert items.len() == 2
+    assert items[0].para_id == "AAAA0002"
+    assert items[0].text == "Para 1\nPara 2"
+    assert items[0].done
+    assert items[1].para_id == ""
+    assert !items[1].done
+}
+
+test "validation errors for author UTF-16 limit, empty text, invalid action, and missing comment" {
+    let doc = std.bytes.of_str(comments_sample_doc_xml())
+    let cm = std.bytes.of_str(comments_sample_xml())
+    let ext = std.bytes.of_str(comments_sample_ext_xml())
+
+    // 128 emojis = 256 UTF-16 code units (> 255).
+    let long_author_b = std.bytes.Bytes.new()
+    for _ in 0..128 {
+        long_author_b.push_str("😀")
+    }
+    let long_author = std.text.from_utf8_lossy(long_author_b.view_of())
+    let err_len: Result<docx_mcp.comments.CommentsPatchResult, docx_mcp.comments.CommentError> = try {
+        docx_mcp.comments.add_comments(doc.view_of(), cm.view_of(), ext.view_of(), long_author, "2026-12-28T13:00:00Z", [
+            docx_mcp.comments.AddCommentRequest { paragraph_index: .Some(1), anchor_text: .Some("Bold"), text: "hi" },
+        ])?
+    }
+    assert err_len is .Err(e) && e.code == "invalid_author"
+
+    let err_empty_rep: Result<docx_mcp.comments.CommentsPatchResult, docx_mcp.comments.CommentError> = try {
+        docx_mcp.comments.edit_comment(doc.view_of(), cm.view_of(), ext.view_of(), "2", "Bob", "2026-12-28T13:00:00Z", "replace", .Some(""))?
+    }
+    assert err_empty_rep is .Err(e) && e.code == "empty_comment_text"
+
+    let err_action: Result<docx_mcp.comments.CommentsPatchResult, docx_mcp.comments.CommentError> = try {
+        docx_mcp.comments.edit_comment(doc.view_of(), cm.view_of(), ext.view_of(), "2", "Bob", "2026-12-28T13:00:00Z", "resolve", .None)?
+    }
+    assert err_action is .Err(e) && e.code == "invalid_action"
+
+    let err_missing: Result<docx_mcp.comments.CommentsPatchResult, docx_mcp.comments.CommentError> = try {
+        docx_mcp.comments.edit_comment(doc.view_of(), cm.view_of(), ext.view_of(), "999", "Bob", "2026-12-28T13:00:00Z", "delete", .None)?
+    }
+    assert err_missing is .Err(e) && e.code == "comment_not_found"
+}
+
+test "ensure_comments_rel and ensure_comments_ext_rel handle u64 max rId without overflow" {
+    let rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId18446744073709551615" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#
+    let with_cm = docx_mcp.comments.ensure_comments_rel(std.bytes.of_str(rels).view_of())
+    let with_cm_str = std.text.from_utf8(with_cm)?
+    assert with_cm_str.contains("Id=\"rId1\"")
+    assert with_cm_str.contains("Target=\"/word/comments.xml\"")
+
+    let with_ext = docx_mcp.comments.ensure_comments_ext_rel(with_cm.view_of())
+    let with_ext_str = std.text.from_utf8(with_ext)?
+    assert with_ext_str.contains("Id=\"rId2\"")
+    assert with_ext_str.contains("Type=\"http://schemas.microsoft.com/office/2011/relationships/commentsExtended\"")
+    assert with_ext_str.contains("Target=\"/word/commentsExtended.xml\"")
+
+    // Idempotent second call.
+    let with_ext2 = docx_mcp.comments.ensure_comments_ext_rel(with_ext.view_of())
+    assert std.text.from_utf8(with_ext2)? == with_ext_str
+
+    // Content type helper for commentsExtended.xml.
+    let ct = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#
+    let ct_ext = docx_mcp.comments.ensure_comments_ext_content_type(std.bytes.of_str(ct).view_of())
+    let ct_ext_str = std.text.from_utf8(ct_ext)?
+    assert ct_ext_str.contains("<Override PartName=\"/word/commentsExtended.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.commentsExtended+xml\"/>")
+    assert std.text.from_utf8(docx_mcp.comments.ensure_comments_ext_content_type(ct_ext.view_of()))? == ct_ext_str
+}
+
+test "add_comments rejects ambiguous anchor plus reply request" {
+    let doc = std.bytes.of_str(comments_sample_doc_xml())
+    let cm = std.bytes.of_str(comments_sample_xml())
+    let ext = std.bytes.of_str(comments_sample_ext_xml())
+
+    let err_pidx: Result<docx_mcp.comments.CommentsPatchResult, docx_mcp.comments.CommentError> = try {
+        docx_mcp.comments.add_comments(doc.view_of(), cm.view_of(), ext.view_of(), "Rev", "2026-12-28T14:00:00Z", [
+            docx_mcp.comments.AddCommentRequest {
+                paragraph_index: .Some(0),
+                reply_to_comment_id: .Some("1"),
+                text: "ambiguous",
+            },
+        ])?
+    }
+    assert err_pidx is .Err(e) && e.code == "ambiguous_comment_request"
+
+    let err_anchor: Result<docx_mcp.comments.CommentsPatchResult, docx_mcp.comments.CommentError> = try {
+        docx_mcp.comments.add_comments(doc.view_of(), cm.view_of(), ext.view_of(), "Rev", "2026-12-28T14:00:00Z", [
+            docx_mcp.comments.AddCommentRequest {
+                anchor_text: .Some("key claim"),
+                reply_to_comment_id: .Some("1"),
+                text: "ambiguous",
+            },
+        ])?
+    }
+    assert err_anchor is .Err(e) && e.code == "ambiguous_comment_request"
+}
+
+test "add_comments reply without commentsExtended creates it, rejects missing paraId, and flattens reply-to-reply" {
+    let doc = std.bytes.of_str(comments_sample_doc_xml())
+    let cm = std.bytes.of_str(comments_sample_xml())
+
+    // 1. Reply on doc without commentsExtended.xml creates a valid one with both parent and reply entries.
+    let res = docx_mcp.comments.add_comments(doc.view_of(), cm.view_of(), [], "Carol", "2026-12-28T14:00:00Z", [
+        docx_mcp.comments.AddCommentRequest {
+            reply_to_comment_id: .Some("1"),
+            text: "First reply without prior ext",
+        },
+    ])?
+    assert res.comments_ext_xml is .Some(_)
+    let created_ext_bytes = res.comments_ext_xml ?? []
+    let created_ext_str = std.text.from_utf8(created_ext_bytes)?
+    assert created_ext_str.contains("<w15:commentsEx xmlns:w15=\"http://schemas.microsoft.com/office/word/2012/wordml\">")
+    assert created_ext_str.contains("<w15:commentEx w15:paraId=\"10000001\" w15:done=\"0\"/>")
+    assert created_ext_str.contains("w15:paraIdParent=\"10000001\"")
+    let items_created = docx_mcp.comments.read_comments(res.doc_xml.view_of(), res.comments_xml.view_of(), created_ext_bytes.view_of())?
+    assert items_created.len() == 3
+    assert items_created[2].parent_id is .Some("1")
+
+    // 2. Reply to parent without w14:paraId fails with threading_unavailable.
+    let doc_no_pid = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:commentRangeStart w:id="1"/><w:r><w:t>Text</w:t></w:r><w:commentRangeEnd w:id="1"/><w:r><w:commentReference w:id="1"/></w:r></w:p></w:body></w:document>"#
+    let cm_no_pid = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:comment w:id="1" w:author="A" w:date="2026-12-28T00:00:00Z" w:initials="A"><w:p><w:r><w:t>No paraId</w:t></w:r></w:p></w:comment></w:comments>"#
+    let err_no_pid: Result<docx_mcp.comments.CommentsPatchResult, docx_mcp.comments.CommentError> = try {
+        docx_mcp.comments.add_comments(
+            std.bytes.of_str(doc_no_pid).view_of(),
+            std.bytes.of_str(cm_no_pid).view_of(),
+            [],
+            "B",
+            "2026-12-28T14:00:00Z",
+            [docx_mcp.comments.AddCommentRequest { reply_to_comment_id: .Some("1"), text: "reply" }],
+        )?
+    }
+    assert err_no_pid is .Err(e) && e.code == "threading_unavailable"
+
+    // 3. Reply-to-reply (comment 2 is already a reply to comment 1) flattens to thread root 1's paraId.
+    let ext = std.bytes.of_str(comments_sample_ext_xml())
+    let flat_res = docx_mcp.comments.add_comments(doc.view_of(), cm.view_of(), ext.view_of(), "Dave", "2026-12-28T14:05:00Z", [
+        docx_mcp.comments.AddCommentRequest {
+            reply_to_comment_id: .Some("2"),
+            text: "Reply to reply",
+        },
+    ])?
+    let flat_ext_bytes = flat_res.comments_ext_xml ?? []
+    let flat_ext_str = std.text.from_utf8(flat_ext_bytes)?
+    assert flat_ext_str.contains("w15:paraIdParent=\"10000001\"")
+    assert !flat_ext_str.contains("w15:paraIdParent=\"10000002\"")
+    let flat_items = docx_mcp.comments.read_comments(flat_res.doc_xml.view_of(), flat_res.comments_xml.view_of(), flat_ext_bytes.view_of())?
+    assert flat_items.len() == 3
+    assert flat_items[2].parent_id is .Some("1")
+}
+
+test "edit_comment refuses namespace-aliased doc_xml for both replace and delete" {
+    let aliased_doc = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wx="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:commentRangeStart w:id="2"/><w:commentRangeEnd w:id="2"/><w:r><w:commentReference w:id="2"/></w:r></w:p></w:body></w:document>"#
+    let cm = std.bytes.of_str(comments_sample_xml())
+    let ext = std.bytes.of_str(comments_sample_ext_xml())
+
+    let err_rep: Result<docx_mcp.comments.CommentsPatchResult, docx_mcp.comments.CommentError> = try {
+        docx_mcp.comments.edit_comment(
+            std.bytes.of_str(aliased_doc).view_of(),
+            cm.view_of(),
+            ext.view_of(),
+            "2",
+            "Bob",
+            "2026-12-28T14:00:00Z",
+            "replace",
+            .Some("Updated"),
+        )?
+    }
+    assert err_rep is .Err(e) && e.code == "unsupported_namespace"
+
+    let err_del: Result<docx_mcp.comments.CommentsPatchResult, docx_mcp.comments.CommentError> = try {
+        docx_mcp.comments.edit_comment(
+            std.bytes.of_str(aliased_doc).view_of(),
+            cm.view_of(),
+            ext.view_of(),
+            "2",
+            "Bob",
+            "2026-12-28T14:00:00Z",
+            "delete",
+            .None,
+        )?
+    }
+    assert err_del is .Err(e) && e.code == "unsupported_namespace"
+}
+
+test "edit_comment delete sets deleted_para_id and remove_modern_comment_metadata cleans ids and extensible parts" {
+    let doc = std.bytes.of_str(comments_sample_doc_xml())
+    let cm = std.bytes.of_str(comments_sample_xml())
+    let ext = std.bytes.of_str(comments_sample_ext_xml())
+
+    let del_res = docx_mcp.comments.edit_comment(doc.view_of(), cm.view_of(), ext.view_of(), "2", "Bob", "2026-12-28T14:00:00Z", "delete", .None)?
+    assert del_res.deleted_para_id == "10000002"
+
+    let ids_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w16cid:commentsIds xmlns:w16cid="http://schemas.microsoft.com/office/word/2016/wordml/cid"><w16cid:commentId w16cid:paraId="10000001" w16cid:durableId="AAAA1111"/><w16cid:commentId w16cid:paraId="10000002" w16cid:durableId="bbbb2222"/></w16cid:commentsIds>"#
+    let cex_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w16cex:commentsExtensible xmlns:w16cex="http://schemas.microsoft.com/office/word/2018/wordml/cex"><w16cex:commentExtensible w16cex:durableId="AAAA1111" w16cex:dateUtc="2026-12-27T10:00:00Z"/><w16cex:commentExtensible w16cex:durableId="BBBB2222" w16cex:dateUtc="2026-12-27T11:00:00Z"/></w16cex:commentsExtensible>"#
+
+    // Use lowercase paraId to confirm case-insensitive hex matching across both parts.
+    let (out_ids_opt, out_cex_opt) = docx_mcp.comments.remove_modern_comment_metadata(
+        std.bytes.of_str(ids_xml).view_of(),
+        std.bytes.of_str(cex_xml).view_of(),
+        "10000002",
+    )
+    assert out_ids_opt is .Some(_)
+    assert out_cex_opt is .Some(_)
+    let out_ids_str = std.text.from_utf8(out_ids_opt ?? [])?
+    let out_cex_str = std.text.from_utf8(out_cex_opt ?? [])?
+    assert out_ids_str.contains("w16cid:paraId=\"10000001\"")
+    assert !out_ids_str.contains("w16cid:paraId=\"10000002\"")
+    assert out_cex_str.contains("w16cex:durableId=\"AAAA1111\"")
+    assert !out_cex_str.contains("w16cex:durableId=\"BBBB2222\"")
+}

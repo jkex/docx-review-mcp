@@ -1,0 +1,2677 @@
+namespace docx_mcp.comments;
+
+/// Structured error returned by pure OOXML comment reading and editing routines.
+@derive(Eq, Show)
+pub struct CommentError {
+    pub code: str
+    pub message: str
+}
+
+/// Metadata and anchored context for one Word comment.
+@derive(Eq, Show, std.Json)
+pub struct CommentInfo {
+    pub id: str
+    pub author: str
+    pub date: str
+    pub initials: str
+    pub text: str
+    pub para_id: str
+    pub parent_id: Option<str>
+    pub done: bool
+    pub paragraph_index: Option<u64>
+    pub anchor_text: str
+}
+
+/// One request to add either a new anchored comment or a threaded reply.
+@derive(Eq, Show, std.Json)
+pub struct AddCommentRequest {
+    pub paragraph_index: Option<u64> = .None
+    pub anchor_text: Option<str> = .None
+    pub reply_to_comment_id: Option<str> = .None
+    pub text: str
+}
+
+/// Result of adding, replacing, or deleting comments.
+pub struct CommentsPatchResult {
+    pub doc_xml: Vec<u8>
+    pub comments_xml: Vec<u8>
+    pub comments_ext_xml: Option<Vec<u8>>
+    pub comment_ids: Vec<u64>
+    pub date: str
+    pub deleted_para_id: str = ""
+}
+
+const WML_NS: str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+const W14_NS: str = "http://schemas.microsoft.com/office/word/2010/wordml"
+const W15_NS: str = "http://schemas.microsoft.com/office/word/2012/wordml"
+const MC_NS: str = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+const STRICT_OOXML_PREFIX: str = "http://purl.oclc.org/ooxml/"
+const MAX_AUTHOR_CHARS: u64 = 255
+const MAX_COMMENT_ID: u64 = 2147483647
+const MAX_PARA_ID: u64 = 2147483646
+const COMMENTS_PART_NAME: str = "/word/comments.xml"
+const COMMENTS_EXT_PART_NAME: str = "/word/commentsExtended.xml"
+const COMMENTS_CONTENT_TYPE: str = "application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml"
+const COMMENTS_EXT_CONTENT_TYPE: str = "application/vnd.openxmlformats-officedocument.wordprocessingml.commentsExtended+xml"
+const COMMENTS_REL_TYPE: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments"
+const COMMENTS_EXT_REL_TYPE: str = "http://schemas.microsoft.com/office/2011/relationships/commentsExtended"
+
+fn make_err(code: str, message: str) -> CommentError {
+    CommentError { code: code.clone(), message: message.clone() }
+}
+
+fn fmt_xml_err(err: xml.Error) -> str {
+    match err {
+        .Malformed { at, fault } => "Malformed XML at byte $at: $fault",
+        .Truncated { at } => "Truncated XML token at byte $at",
+        .TooLarge { at, cap } => "XML token at byte $at exceeds cap $cap",
+        .TooManyAttributes { at, cap } => "XML tag at byte $at exceeds attribute cap $cap",
+        .WrongState { at } => "XML scanner wrong state at byte $at",
+    }
+}
+
+fn bytes_to_str(b: std.bytes.Bytes) -> str {
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+fn bytes_eq(a: [u8], s: str) -> bool {
+    if a.len() != s.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != s.byte(i) { return false }
+    }
+    true
+}
+
+fn slice_str(buf: [u8], start: u64, end: u64) -> str {
+    std.text.from_utf8_lossy(buf[start..end])
+}
+
+fn qname_str(tok: xml.Token, buf: [u8]) -> str {
+    slice_str(buf, tok.name_start, tok.name_end)
+}
+
+fn attr_q(tok: xml.Token, buf: [u8], qualified: str) -> Option<str> {
+    if tok.attr_qualified(buf, qualified) is .Some(a) {
+        .Some(a.value(buf))
+    } else {
+        .None
+    }
+}
+
+fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+fn is_decimal_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+fn normalize_decimal_id(s: str) -> str {
+    let t = s.trim()
+    let unsigned = if t.len() > 0 && t.byte(0) == '+' {
+        t[1..t.len()].clone()
+    } else {
+        t.clone()
+    }
+    if !is_decimal_digits(unsigned) { return s.clone() }
+    let i: u64 = 0
+    while i + 1 < unsigned.len() && unsigned.byte(i) == '0' {
+        i += 1
+    }
+    unsigned[i..unsigned.len()].clone()
+}
+
+fn parse_u64_strict(s: str) -> Option<u64> {
+    let trimmed = s.trim()
+    let unsigned = if trimmed.len() > 0 && trimmed.byte(0) == '+' {
+        trimmed[1..trimmed.len()].clone()
+    } else {
+        trimmed.clone()
+    }
+    if !is_decimal_digits(unsigned) { return .None }
+    let parsed: Option<u64> = try {
+        .Some(std.num.parse_u64(unsigned)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    parsed
+}
+
+fn to_upper_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    bytes_to_str(out)
+}
+
+fn parse_hex_u64(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.is_empty() || t.len() > 16 { return .None }
+    let acc: u64 = 0
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        let d: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10).to_u64()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10).to_u64()
+        } else {
+            return .None
+        }
+        acc = acc * 16 + d
+    }
+    .Some(acc)
+}
+
+fn format_hex8(v: u64) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(8)
+    let shift: u64 = 28
+    while true {
+        let nibble = (v >> shift) & 0xF
+        out.push_byte(digits.byte(nibble))
+        if shift == 0 { break }
+        shift -= 4
+    }
+    bytes_to_str(out)
+}
+
+fn is_disallowed_xml_char(cp: u32) -> bool {
+    cp <= 0x0008 ||
+    cp == 0x000B ||
+    cp == 0x000C ||
+    (cp >= 0x000E && cp <= 0x001F) ||
+    cp == 0xFFFE ||
+    cp == 0xFFFF
+}
+
+fn has_forbidden_attr_char(s: str) -> bool {
+    for cp in s.chars() {
+        if is_disallowed_xml_char(cp) || cp == 0x09 || cp == 0x0A || cp == 0x0D {
+            return true
+        }
+    }
+    false
+}
+
+fn has_forbidden_comment_char(s: str) -> bool {
+    for cp in s.chars() {
+        if is_disallowed_xml_char(cp) || cp == 0x09 || cp == 0x0D {
+            return true
+        }
+    }
+    false
+}
+
+fn exceeds_char_limit(s: str, limit: u64) -> bool {
+    let units: u64 = 0
+    for cp in s.chars() {
+        units += if cp > 0xFFFF { 2 } else { 1 }
+        if units > limit { return true }
+    }
+    false
+}
+
+fn derive_initials(author: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let in_word: bool = false
+    let count: u64 = 0
+    for i in 0..author.len() {
+        let b = author.byte(i)
+        if is_ascii_ws(b) {
+            in_word = false
+        } else if !in_word {
+            in_word = true
+            if count < 4 {
+                if b >= 'a' && b <= 'z' {
+                    out.push_byte(b - 32)
+                } else if b < 0x80 {
+                    out.push_byte(b)
+                } else {
+                    // Copy full UTF-8 leading+continuation sequence for non-ASCII initial.
+                    let j = i
+                    out.push_byte(author.byte(j))
+                    j += 1
+                    while j < author.len() && (author.byte(j) & 0xC0) == 0x80 {
+                        out.push_byte(author.byte(j))
+                        j += 1
+                    }
+                }
+                count += 1
+            }
+        }
+    }
+    if out.len() == 0 { "A" } else { bytes_to_str(out) }
+}
+
+fn scan_all_tokens(xml_bytes: [u8], label: str) -> Vec<xml.Token> fails { CommentError } {
+    let scanner = xml.Scanner.new()
+    scanner.push(xml_bytes)
+    scanner.finish()
+    let tokens: Vec<xml.Token> = []
+    while true {
+        let step = scanner.next() catch { e => fail make_err("malformed_xml", "$label: ${fmt_xml_err(e)}") }
+        match step {
+            .Token { token } => tokens.push(token),
+            .NeedMore => fail make_err("malformed_xml", "$label: Unexpected NeedMore after Scanner.finish()"),
+            .Eof => break,
+        }
+    }
+    tokens
+}
+
+fn has_xmlns_decl(tok: xml.Token, buf: [u8]) -> bool {
+    let attrs = tok.attrs(buf)
+    while true {
+        let .Some(a) = attrs.next(buf) else { break }
+        let aq = a.qualified(buf)
+        if bytes_eq(aq, "xmlns") || (aq.len() > 6 && bytes_eq(a.prefix(buf), "xmlns")) {
+            return true
+        }
+    }
+    false
+}
+
+fn check_namespace_decls(tok: xml.Token, buf: [u8], q: str, mut errs: Vec<str>) fails { CommentError } {
+    let attrs = tok.attrs(buf)
+    while true {
+        let .Some(a) = attrs.next(buf) else { break }
+        let aq = a.qualified(buf)
+        if bytes_eq(aq, "xmlns") {
+            let val = a.value(buf)
+            if val.starts_with(STRICT_OOXML_PREFIX) {
+                fail make_err("strict_ooxml_unsupported", "OOXML Strict packages (purl.oclc.org) are not supported")
+            } else if val == WML_NS {
+                errs.push("Default namespace bound to WordprocessingML on <$q> is unsupported (only prefix 'w' is supported)")
+            }
+        } else if aq.len() > 6 && bytes_eq(a.prefix(buf), "xmlns") {
+            let prefix = slice_str(aq, 6, aq.len())
+            let val = a.value(buf)
+            if val.starts_with(STRICT_OOXML_PREFIX) {
+                fail make_err("strict_ooxml_unsupported", "OOXML Strict packages (purl.oclc.org) are not supported")
+            } else if prefix == "w" {
+                if val != WML_NS {
+                    errs.push("Prefix 'w' bound to unsupported namespace \"$val\" on <$q>")
+                }
+            } else if val == WML_NS {
+                errs.push("WordprocessingML namespace aliased to prefix '$prefix' on <$q> is unsupported (only prefix 'w' is supported)")
+            }
+        }
+    }
+}
+
+fn validate_author_date(author: str, iso_date: str) fails { CommentError } {
+    if author.trim().is_empty() {
+        fail make_err("invalid_author", "author must be non-empty")
+    }
+    if exceeds_char_limit(author, MAX_AUTHOR_CHARS) {
+        fail make_err("invalid_author", "author must not exceed $MAX_AUTHOR_CHARS characters")
+    }
+    if has_forbidden_attr_char(author) {
+        fail make_err("invalid_author", "author must not contain disallowed XML 1.0 control characters")
+    }
+    if has_forbidden_attr_char(iso_date) {
+        fail make_err("invalid_date", "iso_date must not contain disallowed XML 1.0 control characters")
+    }
+}
+
+fn validate_comment_text(text: str) fails { CommentError } {
+    if text.is_empty() {
+        fail make_err("empty_comment_text", "comment text must not be empty")
+    }
+    if has_forbidden_comment_char(text) {
+        fail make_err("forbidden_control_char", "comment text contains disallowed XML 1.0 control character")
+    }
+}
+
+/// Emit `<w:r><w:t xml:space="preserve">...</w:t></w:r>` runs split on `\n` with `<w:r><w:br/></w:r>`.
+fn push_comment_body_xml(mut out: std.bytes.Bytes, text: str) {
+    let start: u64 = 0
+    for i in 0..=text.len() {
+        if i == text.len() || text.byte(i) == '\n' {
+            if start > 0 {
+                out.push_str("<w:r><w:br/></w:r>")
+            }
+            let line = text[start..i]
+            out.push_str("<w:r><w:t xml:space=\"preserve\">")
+            xml.escape_text(mut out, line)
+            out.push_str("</w:t></w:r>")
+            start = i + 1
+        }
+    }
+}
+
+fn push_comment_element_xml(
+    mut out: std.bytes.Bytes,
+    id: str,
+    author: str,
+    iso_date: str,
+    initials: str,
+    para_id: str,
+    include_w14_ns: bool,
+    text: str,
+) {
+    out.push_str("<w:comment w:id=\"")
+    xml.escape_attr(mut out, id)
+    out.push_str("\" w:author=\"")
+    xml.escape_attr(mut out, author)
+    out.push_str("\" w:date=\"")
+    xml.escape_attr(mut out, iso_date)
+    out.push_str("\" w:initials=\"")
+    xml.escape_attr(mut out, initials)
+    out.push_str("\"><w:p")
+    if include_w14_ns {
+        out.push_str(" xmlns:w14=\"")
+        out.push_str(W14_NS)
+        out.push_str("\"")
+    }
+    if !para_id.is_empty() {
+        out.push_str(" w14:paraId=\"")
+        xml.escape_attr(mut out, para_id)
+        out.push_str("\"")
+    }
+    out.push_str(">")
+    push_comment_body_xml(mut out, text)
+    out.push_str("</w:p></w:comment>")
+}
+
+struct BytePatch {
+    start: u64
+    end: u64
+    replacement: Vec<u8>
+}
+
+fn apply_byte_patches(src: [u8], mut patches: Vec<BytePatch>) -> Vec<u8> {
+    patches.sort_by { a, b =>
+        if a.start < b.start {
+            .Less
+        } else if a.start > b.start {
+            .Greater
+        } else if a.end < b.end {
+            .Less
+        } else if a.end > b.end {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(src.len() + 256)
+    let cursor: u64 = 0
+    for i in 0..patches.len() {
+        let p = patches[i]
+        if p.start > cursor {
+            out.push_bytes(src[cursor..p.start])
+        }
+        out.push_bytes(p.replacement.view_of())
+        cursor = p.end
+    }
+    if cursor < src.len() {
+        out.push_bytes(src[cursor..src.len()])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn splice_before_root_close(
+    src: [u8],
+    is_self_closing: bool,
+    root_end: u64,
+    close_tag_start: u64,
+    close_tag_name: str,
+    insertion: [u8],
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(src.len() + insertion.len() + 32)
+    if is_self_closing && root_end >= 2 {
+        out.push_bytes(src[0..root_end - 2])
+        out.push_str(">")
+        out.push_bytes(insertion)
+        out.push_str("</")
+        out.push_str(close_tag_name)
+        out.push_str(">")
+        if root_end < src.len() {
+            out.push_bytes(src[root_end..src.len()])
+        }
+    } else {
+        out.push_bytes(src[0..close_tag_start])
+        out.push_bytes(insertion)
+        out.push_bytes(src[close_tag_start..src.len()])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parsed representation of one `<w:comment>` entry in `word/comments.xml`.
+struct RawComment {
+    id: str
+    id_norm: str
+    author: str
+    date: str
+    initials: str
+    text: str
+    para_id: str
+    para_id_upper: str
+    xml_start: u64
+    xml_end: u64
+}
+
+struct ParsedComments {
+    comments: Vec<RawComment>
+    max_w_id: u64
+    has_w_id: bool
+    w_id_overflow: bool
+    used_para_ids: Set<str>
+    max_para_id_num: u64
+    has_w14_ns: bool
+    seen_root: bool
+    is_self_closing_root: bool
+    root_end: u64
+    close_tag_start: u64
+}
+
+fn parse_comments_xml(comments_xml: [u8]) -> ParsedComments fails { CommentError } {
+    let parsed = ParsedComments {
+        comments: [],
+        max_w_id: 0,
+        has_w_id: false,
+        w_id_overflow: false,
+        used_para_ids: Set.new(),
+        max_para_id_num: 0,
+        has_w14_ns: false,
+        seen_root: false,
+        is_self_closing_root: false,
+        root_end: 0,
+        close_tag_start: 0,
+    }
+    if comments_xml.len() == 0 {
+        return parsed
+    }
+
+    let tokens = scan_all_tokens(comments_xml, "word/comments.xml")?
+    let stack: Vec<str> = []
+    let ns_errs: Vec<str> = []
+    let in_comment: bool = false
+    let comment_depth: u64 = 0
+    let cur_id: str = ""
+    let cur_author: str = ""
+    let cur_date: str = ""
+    let cur_initials: str = ""
+    let cur_para_id: str = ""
+    let cur_xml_start: u64 = 0
+    let cur_text = std.bytes.Bytes.new()
+    let seen_p_in_comment: bool = false
+    let in_t: bool = false
+
+    for ti in 0..tokens.len() {
+        let tok = tokens[ti]
+        match tok.kind {
+            .StartTag | .EmptyTag => {
+                let is_empty = tok.kind is .EmptyTag
+                let q = qname_str(tok, comments_xml)
+                check_namespace_decls(tok, comments_xml, q, mut ns_errs)?
+
+                if stack.len() == 0 && !parsed.seen_root && q == "w:comments" {
+                    parsed.seen_root = true
+                    parsed.has_w14_ns = attr_q(tok, comments_xml, "xmlns:w14").is_some()
+                    parsed.root_end = tok.end
+                    if is_empty {
+                        parsed.is_self_closing_root = true
+                    }
+                }
+
+                if attr_q(tok, comments_xml, "w:id") is .Some(id_str) {
+                    let id_norm = normalize_decimal_id(id_str)
+                    if is_decimal_digits(id_norm) {
+                        if parse_u64_strict(id_norm) is .Some(id_num) {
+                            if id_num > MAX_COMMENT_ID {
+                                parsed.w_id_overflow = true
+                            }
+                            if !parsed.has_w_id || id_num > parsed.max_w_id {
+                                parsed.max_w_id = id_num
+                                parsed.has_w_id = true
+                            }
+                        } else {
+                            parsed.w_id_overflow = true
+                        }
+                    }
+                }
+
+                if attr_q(tok, comments_xml, "w14:paraId") is .Some(pid) {
+                    let up = to_upper_ascii(pid)
+                    let _ = parsed.used_para_ids.insert(up.clone())
+                    if parse_hex_u64(up) is .Some(hv) {
+                        if hv <= MAX_PARA_ID && hv > parsed.max_para_id_num {
+                            parsed.max_para_id_num = hv
+                        }
+                    }
+                }
+
+                if !in_comment && q == "w:comment" {
+                    let cid = attr_q(tok, comments_xml, "w:id") ?? ""
+                    let cauthor = attr_q(tok, comments_xml, "w:author") ?? ""
+                    let cdate = attr_q(tok, comments_xml, "w:date") ?? ""
+                    let cinit = attr_q(tok, comments_xml, "w:initials") ?? ""
+                    if is_empty {
+                        parsed.comments.push(RawComment {
+                            id: cid.clone(),
+                            id_norm: normalize_decimal_id(cid),
+                            author: cauthor,
+                            date: cdate,
+                            initials: cinit,
+                            text: "",
+                            para_id: "",
+                            para_id_upper: "",
+                            xml_start: tok.start,
+                            xml_end: tok.end,
+                        })
+                    } else {
+                        in_comment = true
+                        comment_depth = 1
+                        cur_id = cid
+                        cur_author = cauthor
+                        cur_date = cdate
+                        cur_initials = cinit
+                        cur_para_id = ""
+                        cur_xml_start = tok.start
+                        cur_text.clear()
+                        seen_p_in_comment = false
+                        in_t = false
+                    }
+                } else if in_comment {
+                    if q == "w:p" {
+                        if seen_p_in_comment {
+                            cur_text.push_byte('\n')
+                        }
+                        seen_p_in_comment = true
+                        if attr_q(tok, comments_xml, "w14:paraId") is .Some(pid) {
+                            cur_para_id = pid
+                        }
+                    } else if q == "w:br" || q == "w:cr" {
+                        cur_text.push_byte('\n')
+                    } else if q == "w:tab" {
+                        cur_text.push_byte('\t')
+                    } else if q == "w:t" && !is_empty {
+                        in_t = true
+                    }
+                    if !is_empty {
+                        comment_depth += 1
+                    }
+                }
+
+                if !is_empty {
+                    stack.push(q)
+                }
+            }
+            .EndTag => {
+                let q = qname_str(tok, comments_xml)
+                if stack.len() > 0 {
+                    let _ = try { stack.pop()? }
+                }
+                if stack.len() == 0 && q == "w:comments" {
+                    parsed.close_tag_start = tok.start
+                }
+                if in_comment {
+                    if q == "w:t" {
+                        in_t = false
+                    }
+                    if comment_depth > 0 {
+                        comment_depth -= 1
+                    }
+                    if comment_depth == 0 {
+                        let txt = bytes_to_str(cur_text)
+                        cur_text.clear()
+                        let pid_up = to_upper_ascii(cur_para_id)
+                        parsed.comments.push(RawComment {
+                            id: cur_id.clone(),
+                            id_norm: normalize_decimal_id(cur_id),
+                            author: cur_author.clone(),
+                            date: cur_date.clone(),
+                            initials: cur_initials.clone(),
+                            text: txt,
+                            para_id: cur_para_id.clone(),
+                            para_id_upper: pid_up,
+                            xml_start: cur_xml_start,
+                            xml_end: tok.end,
+                        })
+                        in_comment = false
+                        in_t = false
+                    }
+                }
+            }
+            .Text => {
+                if in_comment && in_t {
+                    xml.decode_into(tok.content(comments_xml), mut cur_text)
+                }
+            }
+            .Cdata => {
+                if in_comment && in_t {
+                    cur_text.push_bytes(tok.content(comments_xml))
+                }
+            }
+            .Comment | .Pi | .Declaration => ()
+        }
+    }
+
+    if ns_errs.len() > 0 {
+        fail make_err("unsupported_namespace", std.text.join(ns_errs, "; "))
+    }
+    if !parsed.seen_root {
+        fail make_err("malformed_xml", "word/comments.xml is missing <w:comments> root element")
+    }
+    if !parsed.is_self_closing_root && parsed.close_tag_start == 0 {
+        fail make_err("malformed_xml", "word/comments.xml is missing closing </w:comments> tag")
+    }
+    parsed
+}
+
+struct CommentExtEntry {
+    para_id_upper: str
+    para_id_parent_upper: str
+    done: bool
+    xml_start: u64
+    xml_end: u64
+}
+
+struct ParsedCommentsExt {
+    entries: Vec<CommentExtEntry>
+    used_para_ids: Set<str>
+    max_para_id_num: u64
+    seen_root: bool
+    is_self_closing_root: bool
+    root_end: u64
+    close_tag_start: u64
+}
+
+fn parse_comments_ext_xml(ext_xml: [u8]) -> ParsedCommentsExt fails { CommentError } {
+    let parsed = ParsedCommentsExt {
+        entries: [],
+        used_para_ids: Set.new(),
+        max_para_id_num: 0,
+        seen_root: false,
+        is_self_closing_root: false,
+        root_end: 0,
+        close_tag_start: 0,
+    }
+    if ext_xml.len() == 0 {
+        return parsed
+    }
+
+    let tokens = scan_all_tokens(ext_xml, "word/commentsExtended.xml")?
+    let stack: Vec<str> = []
+    let in_entry: bool = false
+    let entry_depth: u64 = 0
+    let cur_pid_up: str = ""
+    let cur_parent_up: str = ""
+    let cur_done: bool = false
+    let cur_start: u64 = 0
+
+    for ti in 0..tokens.len() {
+        let tok = tokens[ti]
+        match tok.kind {
+            .StartTag | .EmptyTag => {
+                let is_empty = tok.kind is .EmptyTag
+                let q = qname_str(tok, ext_xml)
+                if stack.len() == 0 && !parsed.seen_root && q == "w15:commentsEx" {
+                    parsed.seen_root = true
+                    parsed.root_end = tok.end
+                    if is_empty {
+                        parsed.is_self_closing_root = true
+                    }
+                }
+                if q == "w15:commentEx" && !in_entry {
+                    let pid = attr_q(tok, ext_xml, "w15:paraId") ?? ""
+                    let ppid = attr_q(tok, ext_xml, "w15:paraIdParent") ?? ""
+                    let done_str = (attr_q(tok, ext_xml, "w15:done") ?? "").trim()
+                    let done = done_str == "1" || done_str == "true"
+                    let pid_up = to_upper_ascii(pid)
+                    let ppid_up = to_upper_ascii(ppid)
+                    if !pid_up.is_empty() {
+                        let _ = parsed.used_para_ids.insert(pid_up.clone())
+                        if parse_hex_u64(pid_up) is .Some(hv) {
+                            if hv <= MAX_PARA_ID && hv > parsed.max_para_id_num {
+                                parsed.max_para_id_num = hv
+                            }
+                        }
+                    }
+                    if !ppid_up.is_empty() {
+                        let _ = parsed.used_para_ids.insert(ppid_up.clone())
+                        if parse_hex_u64(ppid_up) is .Some(hv) {
+                            if hv <= MAX_PARA_ID && hv > parsed.max_para_id_num {
+                                parsed.max_para_id_num = hv
+                            }
+                        }
+                    }
+                    if is_empty {
+                        parsed.entries.push(CommentExtEntry {
+                            para_id_upper: pid_up,
+                            para_id_parent_upper: ppid_up,
+                            done,
+                            xml_start: tok.start,
+                            xml_end: tok.end,
+                        })
+                    } else {
+                        in_entry = true
+                        entry_depth = 1
+                        cur_pid_up = pid_up
+                        cur_parent_up = ppid_up
+                        cur_done = done
+                        cur_start = tok.start
+                    }
+                } else if in_entry && !is_empty {
+                    entry_depth += 1
+                }
+                if !is_empty {
+                    stack.push(q)
+                }
+            }
+            .EndTag => {
+                let q = qname_str(tok, ext_xml)
+                if stack.len() > 0 {
+                    let _ = try { stack.pop()? }
+                }
+                if stack.len() == 0 && q == "w15:commentsEx" {
+                    parsed.close_tag_start = tok.start
+                }
+                if in_entry {
+                    if entry_depth > 0 {
+                        entry_depth -= 1
+                    }
+                    if entry_depth == 0 {
+                        parsed.entries.push(CommentExtEntry {
+                            para_id_upper: cur_pid_up.clone(),
+                            para_id_parent_upper: cur_parent_up.clone(),
+                            done: cur_done,
+                            xml_start: cur_start,
+                            xml_end: tok.end,
+                        })
+                        in_entry = false
+                    }
+                }
+            }
+            .Text | .Cdata | .Comment | .Pi | .Declaration => ()
+        }
+    }
+
+    if !parsed.seen_root {
+        fail make_err("malformed_xml", "word/commentsExtended.xml is missing <w15:commentsEx> root element")
+    }
+    if !parsed.is_self_closing_root && parsed.close_tag_start == 0 {
+        fail make_err("malformed_xml", "word/commentsExtended.xml is missing closing </w15:commentsEx> tag")
+    }
+    parsed
+}
+
+// --- Document scanning helpers (matching ooxml.blood barrier rules) ---
+
+fn is_nested_p_container(q: str) -> bool {
+    q == "w:drawing" ||
+    q == "w:pict" ||
+    q == "mc:AlternateContent" ||
+    q == "w:txbxContent" ||
+    q == "v:textbox"
+}
+
+fn is_revision_wrapper(q: str) -> bool {
+    q == "w:ins" || q == "w:del" || q == "w:moveFrom" || q == "w:moveTo"
+}
+
+fn is_drawing_barrier(q: str) -> bool {
+    q == "w:drawing" || q == "w:pict" || q == "mc:AlternateContent"
+}
+
+fn is_math_barrier(q: str) -> bool {
+    q == "m:oMath" || q == "m:oMathPara"
+}
+
+fn is_opaque_barrier(q: str) -> bool {
+    q == "w:del" || q == "w:moveFrom" || q == "w:sdtPr" || is_drawing_barrier(q) || is_math_barrier(q)
+}
+
+fn is_edit_barrier(q: str) -> bool {
+    is_revision_wrapper(q) ||
+    is_drawing_barrier(q) ||
+    is_math_barrier(q) ||
+    q == "w:hyperlink" ||
+    q == "w:sdt" ||
+    q == "w:customXml"
+}
+
+fn is_id_pairing_end(q: str) -> bool {
+    q == "w:bookmarkEnd" ||
+    q == "w:commentRangeEnd" ||
+    q == "w:commentReference" ||
+    q == "w:moveFromRangeEnd" ||
+    q == "w:moveToRangeEnd" ||
+    q == "w:permEnd" ||
+    q == "w:customXmlInsRangeEnd" ||
+    q == "w:customXmlDelRangeEnd" ||
+    q == "w:customXmlMoveFromRangeEnd" ||
+    q == "w:customXmlMoveToRangeEnd"
+}
+
+fn w_id_class(q: str) -> Option<str> {
+    if is_id_pairing_end(q) { return .None }
+    if q == "w:footnoteReference" || q == "w:endnoteReference" || q == "w:footnote" || q == "w:endnote" {
+        return .None
+    }
+    if q == "w:bookmarkStart" { return .Some("bookmark") }
+    if q == "w:commentRangeStart" { return .Some("comment") }
+    if q == "w:permStart" { return .Some("perm") }
+    if q == "w:moveFromRangeStart" { return .Some("moveFromRange") }
+    if q == "w:moveToRangeStart" { return .Some("moveToRange") }
+    if q == "w:customXmlInsRangeStart" ||
+       q == "w:customXmlDelRangeStart" ||
+       q == "w:customXmlMoveFromRangeStart" ||
+       q == "w:customXmlMoveToRangeStart" {
+        return .Some("customXmlRange")
+    }
+    .Some("rev")
+}
+
+struct PlainRun {
+    xml_start: u64
+    xml_end: u64
+    has_rpr: bool
+    rpr_start: u64
+    rpr_end: u64
+    text: str
+}
+
+struct Segment {
+    runs: Vec<PlainRun>
+}
+
+struct ParsedParagraph {
+    paragraph_index: u64
+    raw_text: str
+    segments: Vec<Segment>
+}
+
+fn ParsedParagraph.flush_segment(mut p: ParsedParagraph, mut pending: Vec<PlainRun>) {
+    if pending.len() > 0 {
+        let moved = std.mem.take(mut pending)
+        p.segments.push(Segment { runs: moved })
+    }
+}
+
+struct ActiveRun {
+    active: bool
+    xml_start: u64
+    depth: u64
+    has_rpr: bool
+    rpr_start: u64
+    rpr_end: u64
+    in_rpr: bool
+    rpr_depth: u64
+    in_t: bool
+    has_t: bool
+    invalid: bool
+    text: std.bytes.Bytes
+}
+
+fn ActiveRun.empty() -> ActiveRun {
+    ActiveRun {
+        active: false,
+        xml_start: 0,
+        depth: 0,
+        has_rpr: false,
+        rpr_start: 0,
+        rpr_end: 0,
+        in_rpr: false,
+        rpr_depth: 0,
+        in_t: false,
+        has_t: false,
+        invalid: false,
+        text: std.bytes.Bytes.new(),
+    }
+}
+
+struct ZoteroBm {
+    id_norm: str
+}
+
+struct DocCommentRef {
+    id_norm: str
+    ref_start: u64
+    ref_end: u64
+    in_run: bool
+    run_start: u64
+    run_end: u64
+    run_has_other_content: bool
+    paragraph_index: Option<u64>
+}
+
+struct DocMarkerSpan {
+    id_norm: str
+    start: u64
+    end: u64
+    paragraph_index: Option<u64>
+}
+
+struct DocAnchorInfo {
+    id_norm: str
+    paragraph_index: Option<u64>
+    anchor_text: str
+}
+
+struct ActiveCommentRange {
+    id_norm: str
+    text: std.bytes.Bytes
+}
+
+struct PendingOpenMarker {
+    id_norm: str
+    start: u64
+    depth: u64
+    paragraph_index: Option<u64>
+}
+
+struct RunTracker {
+    active: bool
+    depth: u64
+    start: u64
+    has_non_rpr_non_ref: bool
+    comment_ref_count: u64
+    ref_indices: Vec<u64>
+}
+
+fn RunTracker.empty() -> RunTracker {
+    RunTracker {
+        active: false,
+        depth: 0,
+        start: 0,
+        has_non_rpr_non_ref: false,
+        comment_ref_count: 0,
+        ref_indices: [],
+    }
+}
+
+struct ParsedDocForComments {
+    paragraphs: Vec<ParsedParagraph>
+    max_w_id: u64
+    has_w_id: bool
+    w_id_overflow: bool
+    ns_errors: Vec<str>
+    tag_errors: Vec<str>
+    field_errors: Vec<str>
+    id_errors: Vec<str>
+    range_starts: Vec<DocMarkerSpan>
+    range_ends: Vec<DocMarkerSpan>
+    comment_refs: Vec<DocCommentRef>
+    anchors: Vec<DocAnchorInfo>
+}
+
+fn find_or_create_anchor(mut anchors: Vec<DocAnchorInfo>, id_norm: str) -> u64 {
+    for i in 0..anchors.len() {
+        if anchors[i].id_norm == id_norm {
+            return i
+        }
+    }
+    anchors.push(DocAnchorInfo { id_norm: id_norm.clone(), paragraph_index: .None, anchor_text: "" })
+    anchors.len() - 1
+}
+
+fn parse_doc_for_comments(xml_bytes: [u8]) -> ParsedDocForComments fails { CommentError } {
+    if xml_bytes.len() == 0 {
+        fail make_err("malformed_xml", "word/document.xml is empty")
+    }
+    let tokens = scan_all_tokens(xml_bytes, "word/document.xml")?
+
+    let doc = ParsedDocForComments {
+        paragraphs: [],
+        max_w_id: 0,
+        has_w_id: false,
+        w_id_overflow: false,
+        ns_errors: [],
+        tag_errors: [],
+        field_errors: [],
+        id_errors: [],
+        range_starts: [],
+        range_ends: [],
+        comment_refs: [],
+        anchors: [],
+    }
+
+    let stack: Vec<str> = []
+    let seen_root: bool = false
+    let seen_w_ids: Set<str> = Set.new()
+    let body_depth: u64 = 0
+    let nested_p_ignore_depth: u64 = 0
+    let barrier_depth: u64 = 0
+    let opaque_depth: u64 = 0
+    let mc_fallback_depth: u64 = 0
+    let fld_simple_depth: u64 = 0
+    let field_depth: u64 = 0
+
+    let in_top_p: bool = false
+    let cur_p = ParsedParagraph { paragraph_index: 0, raw_text: "", segments: [] }
+    let pending_runs: Vec<PlainRun> = []
+    let cur_p_raw = std.bytes.Bytes.new()
+    let in_ppr: bool = false
+    let ppr_depth: u64 = 0
+    let p_direct_depth: u64 = 0
+
+    let active_run = ActiveRun.empty()
+    let zotero_bm_stack: Vec<ZoteroBm> = []
+    let in_any_t: bool = false
+    let cur_t_bytes = std.bytes.Bytes.new()
+
+    // Comment anchor/marker tracking across the whole document.
+    let active_ranges: Vec<ActiveCommentRange> = []
+    let open_range_starts: Vec<PendingOpenMarker> = []
+    let open_range_ends: Vec<PendingOpenMarker> = []
+    let open_refs: Vec<PendingOpenMarker> = []
+    let run_tracker = RunTracker.empty()
+
+    for ti in 0..tokens.len() {
+        let tok = tokens[ti]
+        match tok.kind {
+            .StartTag | .EmptyTag => {
+                let is_empty = tok.kind is .EmptyTag
+                let q = qname_str(tok, xml_bytes)
+                let parent = if stack.len() > 0 { stack[stack.len() - 1] } else { "" }
+
+                check_namespace_decls(tok, xml_bytes, q, mut doc.ns_errors)?
+
+                if stack.len() == 0 {
+                    if seen_root {
+                        doc.tag_errors.push("Multiple root elements found (unexpected <$q>)")
+                    } else if q != "w:document" {
+                        doc.ns_errors.push("Root element <$q> is not <w:document>")
+                    } else if (attr_q(tok, xml_bytes, "xmlns:w") ?? "") != WML_NS {
+                        doc.ns_errors.push("<w:document> is missing the xmlns:w=\"$WML_NS\" namespace binding")
+                    }
+                    seen_root = true
+                }
+
+                // Track w:id values and class-scoped uniqueness (ignoring mc:Fallback duplicates).
+                if attr_q(tok, xml_bytes, "w:id") is .Some(id_str) {
+                    let id_norm = normalize_decimal_id(id_str)
+                    if is_decimal_digits(id_norm) {
+                        if parse_u64_strict(id_norm) is .Some(id_num) {
+                            if id_num > MAX_COMMENT_ID {
+                                doc.w_id_overflow = true
+                            }
+                            if !doc.has_w_id || id_num > doc.max_w_id {
+                                doc.max_w_id = id_num
+                                doc.has_w_id = true
+                            }
+                        } else {
+                            doc.w_id_overflow = true
+                        }
+                    }
+                    if w_id_class(q).is_some() && id_str.trim() == "-1" {
+                        doc.id_errors.push("Invalid w:id=\"-1\" on <$q> (Word rejects -1)")
+                    }
+                    if mc_fallback_depth == 0 {
+                        if w_id_class(q) is .Some(cls) {
+                            if !seen_w_ids.insert("$cls:$id_norm") {
+                                doc.id_errors.push("Duplicate w:id=\"$id_str\" on <$q>")
+                            }
+                        }
+                    }
+                }
+
+                if q == "mc:Fallback" && !is_empty {
+                    mc_fallback_depth += 1
+                }
+
+                // Enclosing <w:r> tracker for safe commentReference insertion/removal.
+                let cur_p_opt: Option<u64> = if in_top_p { .Some(cur_p.paragraph_index) } else { .None }
+                if q == "w:r" && !run_tracker.active {
+                    if !is_empty {
+                        run_tracker = RunTracker {
+                            active: true,
+                            depth: 1,
+                            start: tok.start,
+                            has_non_rpr_non_ref: false,
+                            comment_ref_count: 0,
+                            ref_indices: [],
+                        }
+                    }
+                } else if run_tracker.active {
+                    if run_tracker.depth == 1 {
+                        if q != "w:rPr" && q != "w:commentReference" {
+                            run_tracker.has_non_rpr_non_ref = true
+                        }
+                        if q == "w:commentReference" {
+                            run_tracker.comment_ref_count += 1
+                        }
+                    }
+                    if !is_empty {
+                        run_tracker.depth += 1
+                    }
+                }
+
+                // Comment range start/end and commentReference tracking.
+                if q == "w:commentRangeStart" {
+                    let cid_norm = normalize_decimal_id(attr_q(tok, xml_bytes, "w:id") ?? "")
+                    let ai = find_or_create_anchor(mut doc.anchors, cid_norm)
+                    if doc.anchors[ai].paragraph_index.is_none() && cur_p_opt.is_some() {
+                        doc.anchors[ai].paragraph_index = cur_p_opt
+                    }
+                    active_ranges.push(ActiveCommentRange { id_norm: cid_norm.clone(), text: std.bytes.Bytes.new() })
+                    if is_empty {
+                        doc.range_starts.push(DocMarkerSpan { id_norm: cid_norm, start: tok.start, end: tok.end, paragraph_index: cur_p_opt })
+                    } else {
+                        open_range_starts.push(PendingOpenMarker { id_norm: cid_norm, start: tok.start, depth: stack.len() + 1, paragraph_index: cur_p_opt })
+                    }
+                    if in_top_p && fld_simple_depth == 0 && barrier_depth == 0 && field_depth == 0 && zotero_bm_stack.len() == 0 {
+                        cur_p.flush_segment(mut pending_runs)
+                    }
+                } else if q == "w:commentRangeEnd" {
+                    let cid_norm = normalize_decimal_id(attr_q(tok, xml_bytes, "w:id") ?? "")
+                    // Close matching active range (searching from top).
+                    let ri = active_ranges.len()
+                    while ri > 0 {
+                        ri -= 1
+                        if active_ranges[ri].id_norm == cid_norm {
+                            let rem_res: Result<ActiveCommentRange, std.NotFound> = try { active_ranges.remove(ri)? }
+                            if rem_res is .Ok(ar) {
+                                let ai = find_or_create_anchor(mut doc.anchors, cid_norm)
+                                if doc.anchors[ai].anchor_text.is_empty() {
+                                    doc.anchors[ai].anchor_text = bytes_to_str(ar.text)
+                                }
+                            }
+                            break
+                        }
+                    }
+                    if is_empty {
+                        doc.range_ends.push(DocMarkerSpan { id_norm: cid_norm, start: tok.start, end: tok.end, paragraph_index: cur_p_opt })
+                    } else {
+                        open_range_ends.push(PendingOpenMarker { id_norm: cid_norm, start: tok.start, depth: stack.len() + 1, paragraph_index: cur_p_opt })
+                    }
+                    if in_top_p && fld_simple_depth == 0 && barrier_depth == 0 && field_depth == 0 && zotero_bm_stack.len() == 0 {
+                        cur_p.flush_segment(mut pending_runs)
+                    }
+                } else if q == "w:commentReference" {
+                    let cid_norm = normalize_decimal_id(attr_q(tok, xml_bytes, "w:id") ?? "")
+                    let ai = find_or_create_anchor(mut doc.anchors, cid_norm)
+                    if doc.anchors[ai].paragraph_index.is_none() && cur_p_opt.is_some() {
+                        doc.anchors[ai].paragraph_index = cur_p_opt
+                    }
+                    if is_empty {
+                        let ref_idx = doc.comment_refs.len()
+                        doc.comment_refs.push(DocCommentRef {
+                            id_norm: cid_norm,
+                            ref_start: tok.start,
+                            ref_end: tok.end,
+                            in_run: run_tracker.active,
+                            run_start: run_tracker.start,
+                            run_end: 0,
+                            run_has_other_content: true,
+                            paragraph_index: cur_p_opt,
+                        })
+                        if run_tracker.active {
+                            run_tracker.ref_indices.push(ref_idx)
+                        }
+                    } else {
+                        open_refs.push(PendingOpenMarker { id_norm: cid_norm, start: tok.start, depth: stack.len() + 1, paragraph_index: cur_p_opt })
+                    }
+                }
+
+                // Bookmark tracking & Zotero bookmark span barrier.
+                if q == "w:bookmarkStart" {
+                    let b_id = normalize_decimal_id(attr_q(tok, xml_bytes, "w:id") ?? "")
+                    let b_name = attr_q(tok, xml_bytes, "w:name") ?? ""
+                    if b_name.starts_with("ZOTERO_") {
+                        if zotero_bm_stack.len() == 0 && in_top_p && fld_simple_depth == 0 && opaque_depth == 0 && field_depth == 0 {
+                            cur_p.flush_segment(mut pending_runs)
+                        }
+                        zotero_bm_stack.push(ZoteroBm { id_norm: b_id })
+                    } else if in_top_p && fld_simple_depth == 0 && barrier_depth == 0 && field_depth == 0 && zotero_bm_stack.len() == 0 {
+                        cur_p.flush_segment(mut pending_runs)
+                    }
+                } else if q == "w:bookmarkEnd" {
+                    let b_id_norm = normalize_decimal_id(attr_q(tok, xml_bytes, "w:id") ?? "")
+                    let matched_z: Option<u64> = .None
+                    let zi = zotero_bm_stack.len()
+                    while zi > 0 {
+                        zi -= 1
+                        if zotero_bm_stack[zi].id_norm == b_id_norm {
+                            matched_z = .Some(zi)
+                            break
+                        }
+                    }
+                    match matched_z {
+                        .Some(idx) => {
+                            let _ = try { zotero_bm_stack.remove(idx)? }
+                        }
+                        .None => {
+                            if in_top_p && fld_simple_depth == 0 && barrier_depth == 0 && field_depth == 0 && zotero_bm_stack.len() == 0 {
+                                cur_p.flush_segment(mut pending_runs)
+                            }
+                        }
+                    }
+                }
+
+                // Edit/opaque barriers flush any pending plain run segment.
+                if (is_revision_wrapper(q) || is_drawing_barrier(q) || is_math_barrier(q) || q == "w:hyperlink" || q == "w:sdt" || q == "w:customXml") &&
+                   in_top_p && !in_ppr && fld_simple_depth == 0 && opaque_depth == 0 && field_depth == 0 && zotero_bm_stack.len() == 0 {
+                    cur_p.flush_segment(mut pending_runs)
+                }
+
+                if !is_empty && is_edit_barrier(q) {
+                    barrier_depth += 1
+                }
+                if !is_empty && is_opaque_barrier(q) {
+                    opaque_depth += 1
+                }
+
+                if q == "w:body" && !is_empty {
+                    body_depth += 1
+                }
+                if is_nested_p_container(q) && !is_empty {
+                    nested_p_ignore_depth += 1
+                }
+
+                // Entering top-level `<w:p>` directly inside `<w:body>`.
+                if q == "w:p" && body_depth > 0 && parent == "w:body" && !in_top_p && nested_p_ignore_depth == 0 {
+                    let p_idx = doc.paragraphs.len()
+                    if is_empty {
+                        doc.paragraphs.push(ParsedParagraph {
+                            paragraph_index: p_idx,
+                            raw_text: "",
+                            segments: [],
+                        })
+                    } else {
+                        in_top_p = true
+                        cur_p = ParsedParagraph {
+                            paragraph_index: p_idx,
+                            raw_text: "",
+                            segments: [],
+                        }
+                        pending_runs = []
+                        cur_p_raw.clear()
+                        in_ppr = false
+                        ppr_depth = 0
+                        p_direct_depth = 0
+                        active_run = ActiveRun.empty()
+                    }
+                } else if in_top_p {
+                    if q == "w:pPr" && !in_ppr && p_direct_depth == 0 && !active_run.active {
+                        if !is_empty {
+                            in_ppr = true
+                            ppr_depth = 1
+                        }
+                    } else if in_ppr {
+                        if !is_empty { ppr_depth += 1 }
+                    } else if q == "w:fldSimple" {
+                        if fld_simple_depth == 0 && opaque_depth == 0 && field_depth == 0 && zotero_bm_stack.len() == 0 {
+                            cur_p.flush_segment(mut pending_runs)
+                        }
+                        if !is_empty { fld_simple_depth += 1 }
+                    } else if q == "w:r" && p_direct_depth == 0 && fld_simple_depth == 0 && barrier_depth == 0 && field_depth == 0 && zotero_bm_stack.len() == 0 && !active_run.active {
+                        if is_empty {
+                            cur_p.flush_segment(mut pending_runs)
+                        } else {
+                            active_run = ActiveRun {
+                                active: true,
+                                xml_start: tok.start,
+                                depth: 0,
+                                has_rpr: false,
+                                rpr_start: 0,
+                                rpr_end: 0,
+                                in_rpr: false,
+                                rpr_depth: 0,
+                                in_t: false,
+                                has_t: false,
+                                invalid: has_xmlns_decl(tok, xml_bytes),
+                                text: std.bytes.Bytes.new(),
+                            }
+                        }
+                    } else if active_run.active {
+                        if !is_empty {
+                            active_run.depth += 1
+                        }
+                        if active_run.in_rpr {
+                            if q == "w:rPrChange" || tok.attr_qualified(xml_bytes, "w:id").is_some() {
+                                active_run.invalid = true
+                            }
+                            if !is_empty { active_run.rpr_depth += 1 }
+                        } else if q == "w:rPr" && active_run.depth <= 1 && !active_run.in_t {
+                            if !active_run.has_rpr {
+                                active_run.has_rpr = true
+                                active_run.rpr_start = tok.start
+                                if is_empty {
+                                    active_run.rpr_end = tok.end
+                                }
+                            }
+                            if !is_empty {
+                                active_run.in_rpr = true
+                                active_run.rpr_depth = 1
+                            }
+                        } else if q == "w:t" && active_run.depth <= 1 && !active_run.in_t && opaque_depth == 0 {
+                            active_run.has_t = true
+                            if !is_empty {
+                                active_run.in_t = true
+                                cur_t_bytes.clear()
+                            }
+                        } else if q == "w:lastRenderedPageBreak" {
+                            // Pagination cache element is transparent.
+                        } else {
+                            active_run.invalid = true
+                            if q == "w:t" && !is_empty && !in_any_t {
+                                in_any_t = true
+                                cur_t_bytes.clear()
+                            }
+                        }
+                    } else {
+                        if q != "w:proofErr" &&
+                           q != "w:bookmarkStart" && q != "w:bookmarkEnd" &&
+                           q != "w:commentRangeStart" && q != "w:commentRangeEnd" &&
+                           q != "w:ins" && q != "w:del" && q != "w:moveFrom" && q != "w:moveTo" &&
+                           q != "w:drawing" && q != "w:pict" && q != "mc:AlternateContent" &&
+                           q != "m:oMath" && q != "m:oMathPara" &&
+                           q != "w:hyperlink" && q != "w:sdt" && q != "w:customXml" &&
+                           p_direct_depth == 0 {
+                            cur_p.flush_segment(mut pending_runs)
+                        }
+                        if q == "w:t" && !is_empty {
+                            in_any_t = true
+                            cur_t_bytes.clear()
+                        }
+                    }
+
+                    if !is_empty && !in_ppr && !active_run.active {
+                        p_direct_depth += 1
+                    }
+                } else if q == "w:t" && !is_empty && !in_any_t {
+                    in_any_t = true
+                    cur_t_bytes.clear()
+                }
+
+                // Complex field tracking.
+                if q == "w:fldChar" {
+                    let ftype = attr_q(tok, xml_bytes, "w:fldCharType") ?? ""
+                    if ftype == "begin" {
+                        if field_depth == 0 && in_top_p && fld_simple_depth == 0 && opaque_depth == 0 && zotero_bm_stack.len() == 0 {
+                            cur_p.flush_segment(mut pending_runs)
+                        }
+                        field_depth += 1
+                    } else if ftype == "separate" {
+                        if field_depth == 0 {
+                            doc.field_errors.push("Unexpected w:fldChar separate without matching begin")
+                        }
+                    } else if ftype == "end" {
+                        if field_depth == 0 {
+                            doc.field_errors.push("Unexpected w:fldChar end without matching begin")
+                        } else {
+                            field_depth -= 1
+                        }
+                    } else {
+                        doc.field_errors.push("Invalid or missing w:fldCharType=\"$ftype\"")
+                    }
+                }
+
+                if in_top_p && q == "w:t" && !is_empty && !active_run.in_t && !in_any_t {
+                    in_any_t = true
+                    cur_t_bytes.clear()
+                }
+
+                if !is_empty {
+                    stack.push(q)
+                }
+            }
+            .EndTag => {
+                let q = qname_str(tok, xml_bytes)
+                let closing_depth = stack.len()
+                if stack.len() == 0 {
+                    doc.tag_errors.push("Unexpected closing tag </$q>")
+                } else {
+                    let top = stack[stack.len() - 1]
+                    if top != q {
+                        doc.tag_errors.push("Mismatched closing tag </$q>, expected </$top>")
+                    }
+                    let _ = try { stack.pop()? }
+                }
+
+                // Close any non-empty comment marker tags.
+                if open_range_starts.len() > 0 && open_range_starts[open_range_starts.len() - 1].depth == closing_depth && q == "w:commentRangeStart" {
+                    let pop_res: Result<PendingOpenMarker, NotFound> = try { open_range_starts.pop()? }
+                    if pop_res is .Ok(pm) {
+                        doc.range_starts.push(DocMarkerSpan { id_norm: pm.id_norm, start: pm.start, end: tok.end, paragraph_index: pm.paragraph_index })
+                    }
+                } else if open_range_ends.len() > 0 && open_range_ends[open_range_ends.len() - 1].depth == closing_depth && q == "w:commentRangeEnd" {
+                    let pop_res: Result<PendingOpenMarker, NotFound> = try { open_range_ends.pop()? }
+                    if pop_res is .Ok(pm) {
+                        doc.range_ends.push(DocMarkerSpan { id_norm: pm.id_norm, start: pm.start, end: tok.end, paragraph_index: pm.paragraph_index })
+                    }
+                } else if open_refs.len() > 0 && open_refs[open_refs.len() - 1].depth == closing_depth && q == "w:commentReference" {
+                    let pop_res: Result<PendingOpenMarker, NotFound> = try { open_refs.pop()? }
+                    if pop_res is .Ok(pm) {
+                        let ref_idx = doc.comment_refs.len()
+                        doc.comment_refs.push(DocCommentRef {
+                            id_norm: pm.id_norm,
+                            ref_start: pm.start,
+                            ref_end: tok.end,
+                            in_run: run_tracker.active,
+                            run_start: run_tracker.start,
+                            run_end: 0,
+                            run_has_other_content: true,
+                            paragraph_index: pm.paragraph_index,
+                        })
+                        if run_tracker.active {
+                            run_tracker.ref_indices.push(ref_idx)
+                        }
+                    }
+                }
+
+                // Finish `<w:t>`.
+                if q == "w:t" {
+                    if active_run.active && active_run.in_t {
+                        let decoded = bytes_to_str(cur_t_bytes)
+                        active_run.text.push_str(decoded)
+                        if in_top_p {
+                            cur_p_raw.push_str(decoded)
+                        }
+                        if opaque_depth == 0 {
+                            for ai in 0..active_ranges.len() {
+                                active_ranges[ai].text.push_str(decoded)
+                            }
+                        }
+                        cur_t_bytes.clear()
+                        active_run.in_t = false
+                    } else if in_any_t {
+                        let decoded = bytes_to_str(cur_t_bytes)
+                        if in_top_p {
+                            cur_p_raw.push_str(decoded)
+                        }
+                        if opaque_depth == 0 {
+                            for ai in 0..active_ranges.len() {
+                                active_ranges[ai].text.push_str(decoded)
+                            }
+                        }
+                        cur_t_bytes.clear()
+                        in_any_t = false
+                    }
+                }
+
+                // Update run tracker.
+                if run_tracker.active {
+                    if run_tracker.depth > 0 {
+                        run_tracker.depth -= 1
+                    }
+                    if run_tracker.depth == 0 && q == "w:r" {
+                        let has_other = run_tracker.has_non_rpr_non_ref || run_tracker.comment_ref_count > 1
+                        for ri in 0..run_tracker.ref_indices.len() {
+                            let idx = run_tracker.ref_indices[ri]
+                            doc.comment_refs[idx].run_end = tok.end
+                            doc.comment_refs[idx].run_has_other_content = has_other
+                        }
+                        run_tracker = RunTracker.empty()
+                    }
+                }
+
+                // Close elements inside top-level `<w:p>`.
+                if in_top_p {
+                    if q == "w:p" && p_direct_depth == 0 && !active_run.active {
+                        cur_p.flush_segment(mut pending_runs)
+                        cur_p.raw_text = bytes_to_str(cur_p_raw)
+                        doc.paragraphs.push(std.mem.replace(mut cur_p, ParsedParagraph {
+                            paragraph_index: 0,
+                            raw_text: "",
+                            segments: [],
+                        }))
+                        in_top_p = false
+                    } else if in_ppr {
+                        if ppr_depth > 0 { ppr_depth -= 1 }
+                        if ppr_depth == 0 { in_ppr = false }
+                    } else if active_run.active {
+                        if active_run.depth > 0 {
+                            active_run.depth -= 1
+                            if active_run.in_rpr {
+                                if active_run.rpr_depth > 0 { active_run.rpr_depth -= 1 }
+                                if active_run.rpr_depth == 0 {
+                                    active_run.in_rpr = false
+                                    active_run.rpr_end = tok.end
+                                }
+                            }
+                        } else if q == "w:r" {
+                            let finished = std.mem.replace(mut active_run, ActiveRun.empty())
+                            if finished.has_t && !finished.invalid && fld_simple_depth == 0 && barrier_depth == 0 && field_depth == 0 && zotero_bm_stack.len() == 0 {
+                                pending_runs.push(PlainRun {
+                                    xml_start: finished.xml_start,
+                                    xml_end: tok.end,
+                                    has_rpr: finished.has_rpr,
+                                    rpr_start: finished.rpr_start,
+                                    rpr_end: finished.rpr_end,
+                                    text: bytes_to_str(finished.text),
+                                })
+                            } else {
+                                cur_p.flush_segment(mut pending_runs)
+                            }
+                        }
+                    } else {
+                        if p_direct_depth > 0 { p_direct_depth -= 1 }
+                    }
+                }
+
+                if q == "w:fldSimple" && fld_simple_depth > 0 {
+                    fld_simple_depth -= 1
+                }
+                if is_edit_barrier(q) && barrier_depth > 0 {
+                    barrier_depth -= 1
+                }
+                if is_opaque_barrier(q) && opaque_depth > 0 {
+                    opaque_depth -= 1
+                }
+                if q == "mc:Fallback" && mc_fallback_depth > 0 {
+                    mc_fallback_depth -= 1
+                }
+                if q == "w:body" && body_depth > 0 {
+                    body_depth -= 1
+                }
+                if is_nested_p_container(q) && nested_p_ignore_depth > 0 {
+                    nested_p_ignore_depth -= 1
+                }
+            }
+            .Text => {
+                let raw = tok.content(xml_bytes)
+                if (active_run.active && active_run.in_t) || in_any_t {
+                    xml.decode_into(raw, mut cur_t_bytes)
+                }
+            }
+            .Cdata => {
+                let raw = tok.content(xml_bytes)
+                if (active_run.active && active_run.in_t) || in_any_t {
+                    cur_t_bytes.push_bytes(raw)
+                }
+            }
+            .Comment | .Pi | .Declaration => ()
+        }
+    }
+
+    if !seen_root {
+        doc.tag_errors.push("No root element found in XML")
+    }
+    if stack.len() > 0 {
+        for si in 0..stack.len() {
+            doc.tag_errors.push("Unclosed element <${stack[si]}>")
+        }
+    }
+    if field_depth > 0 {
+        doc.field_errors.push("Unclosed complex field (w:fldChar begin without end)")
+    }
+
+    doc
+}
+
+// --- Anchor matching & run splitting helpers ---
+
+@derive(Copy)
+struct SegMatch {
+    seg_index: u64
+    byte_start: u64
+    byte_end: u64
+}
+
+@derive(Copy)
+struct ResolvedAnchor {
+    new_id: u64
+    paragraph_index: u64
+    seg_index: u64
+    byte_start: u64
+    byte_end: u64
+}
+
+fn build_seg_text(seg: Segment) -> (str, Vec<u64>, Vec<u64>) {
+    let buf = std.bytes.Bytes.new()
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    for i in 0..seg.runs.len() {
+        let st = buf.len()
+        buf.push_str(seg.runs[i].text)
+        let en = buf.len()
+        starts.push(st)
+        ends.push(en)
+    }
+    (bytes_to_str(buf), starts, ends)
+}
+
+fn find_all_matches(haystack: str, needle: str, seg_index: u64, mut out: Vec<SegMatch>) {
+    if needle.is_empty() || haystack.len() < needle.len() { return }
+    let pos: u64 = 0
+    while pos + needle.len() <= haystack.len() {
+        let found_res: Result<u64, NotFound> = try { haystack.find_from(needle, pos)? }
+        let found = match found_res {
+            .Ok(idx) => idx,
+            .Err(NotFound { .. }) => break,
+        }
+        out.push(SegMatch {
+            seg_index,
+            byte_start: found,
+            byte_end: found + needle.len(),
+        })
+        let next = found + 1
+        while next < haystack.len() && !haystack.is_char_boundary(next) {
+            next += 1
+        }
+        pos = next
+    }
+}
+
+fn touched_run_range(r_starts: Vec<u64>, r_ends: Vec<u64>, byte_start: u64, byte_end: u64) -> (u64, u64) {
+    let start_ri: u64 = 0
+    let found_start: bool = false
+    let end_ri: u64 = 0
+    for ri in 0..r_starts.len() {
+        if !found_start && r_ends[ri] > byte_start {
+            start_ri = ri
+            found_start = true
+        }
+        if r_starts[ri] < byte_end {
+            end_ri = ri
+        }
+    }
+    (start_ri, end_ri)
+}
+
+fn push_plain_run_xml(
+    mut out: std.bytes.Bytes,
+    xml_bytes: [u8],
+    run: PlainRun,
+    content: str,
+) {
+    out.push_str("<w:r>")
+    if run.has_rpr && run.rpr_end > run.rpr_start {
+        out.push_bytes(xml_bytes[run.rpr_start..run.rpr_end])
+    }
+    out.push_str("<w:t xml:space=\"preserve\">")
+    xml.escape_text(mut out, content)
+    out.push_str("</w:t></w:r>")
+}
+
+fn emit_runs_slice(
+    mut out: std.bytes.Bytes,
+    xml_bytes: [u8],
+    seg: Segment,
+    r_starts: Vec<u64>,
+    r_ends: Vec<u64>,
+    lo: u64,
+    hi: u64,
+) {
+    for ri in 0..seg.runs.len() {
+        if r_ends[ri] > lo && r_starts[ri] < hi {
+            let run = seg.runs[ri]
+            let s_off = if lo > r_starts[ri] { lo - r_starts[ri] } else { 0 }
+            let e_off = if hi < r_ends[ri] { hi - r_starts[ri] } else { run.text.len() }
+            if e_off > s_off {
+                let slice = run.text[s_off..e_off].clone()
+                push_plain_run_xml(mut out, xml_bytes, run, slice)
+            }
+        }
+    }
+}
+
+fn allocate_para_id(mut used: Set<str>, mut next_num: u64) -> str fails { CommentError } {
+    let attempts: u64 = 0
+    while attempts < 1000000 {
+        if next_num == 0 || next_num > MAX_PARA_ID {
+            next_num = 1
+        }
+        let hex = format_hex8(next_num)
+        next_num += 1
+        if used.insert(hex.clone()) {
+            return hex
+        }
+        attempts += 1
+    }
+    fail make_err("id_overflow", "failed to allocate a unique w14:paraId")
+}
+
+// --- Public API ---
+
+/// Read all comments from `word/comments.xml`, resolving threading/done status via
+/// `word/commentsExtended.xml` and paragraph index / anchor text via `word/document.xml`.
+pub fn read_comments(
+    doc_xml: [u8],
+    comments_xml: [u8],
+    comments_ext_xml: [u8],
+) -> Vec<CommentInfo> fails { CommentError } {
+    if comments_xml.len() == 0 {
+        return []
+    }
+    let comments = parse_comments_xml(comments_xml)?
+    let ext = parse_comments_ext_xml(comments_ext_xml)?
+    let doc = parse_doc_for_comments(doc_xml)?
+
+    let result: Vec<CommentInfo> = []
+    for ci in 0..comments.comments.len() {
+        let c = comments.comments[ci]
+
+        // Resolve done & parent_id via commentsExtended.xml.
+        let done: bool = false
+        let parent_id: Option<str> = .None
+        if !c.para_id_upper.is_empty() {
+            for ei in 0..ext.entries.len() {
+                let e = ext.entries[ei]
+                if e.para_id_upper == c.para_id_upper {
+                    done = e.done
+                    if !e.para_id_parent_upper.is_empty() {
+                        for pi in 0..comments.comments.len() {
+                            if comments.comments[pi].para_id_upper == e.para_id_parent_upper {
+                                parent_id = .Some(comments.comments[pi].id.clone())
+                                break
+                            }
+                        }
+                    }
+                    break
+                }
+            }
+        }
+
+        // Resolve paragraph_index & anchor_text from word/document.xml.
+        let p_idx: Option<u64> = .None
+        let anchor_text: str = ""
+        for ai in 0..doc.anchors.len() {
+            if doc.anchors[ai].id_norm == c.id_norm {
+                p_idx = doc.anchors[ai].paragraph_index
+                anchor_text = doc.anchors[ai].anchor_text.clone()
+                break
+            }
+        }
+
+        result.push(CommentInfo {
+            id: c.id.clone(),
+            author: c.author.clone(),
+            date: c.date.clone(),
+            initials: c.initials.clone(),
+            text: c.text.clone(),
+            para_id: c.para_id.clone(),
+            parent_id,
+            done,
+            paragraph_index: p_idx,
+            anchor_text,
+        })
+    }
+    result
+}
+
+/// Add anchored comments and/or threaded replies across `word/document.xml`,
+/// `word/comments.xml`, and optionally `word/commentsExtended.xml`.
+pub fn add_comments(
+    doc_xml: [u8],
+    comments_xml: [u8],
+    comments_ext_xml: [u8],
+    author: str,
+    iso_date: str,
+    requests: Vec<AddCommentRequest>,
+) -> CommentsPatchResult fails { CommentError } {
+    validate_author_date(author, iso_date)?
+    if requests.len() == 0 {
+        fail make_err("empty_requests", "requests list must not be empty")
+    }
+
+    let doc = parse_doc_for_comments(doc_xml)?
+    if doc.ns_errors.len() > 0 {
+        fail make_err("unsupported_namespace", "refusing to edit: ${std.text.join(doc.ns_errors, "; ")}")
+    }
+    if doc.tag_errors.len() > 0 || doc.field_errors.len() > 0 || doc.id_errors.len() > 0 {
+        let problems: Vec<str> = []
+        for i in 0..doc.tag_errors.len() { problems.push(doc.tag_errors[i].clone()) }
+        for i in 0..doc.id_errors.len() { problems.push(doc.id_errors[i].clone()) }
+        for i in 0..doc.field_errors.len() { problems.push(doc.field_errors[i].clone()) }
+        fail make_err("invalid_document", "refusing to edit structurally invalid word/document.xml: ${std.text.join(problems, "; ")}")
+    }
+
+    let comments = parse_comments_xml(comments_xml)?
+    let ext = parse_comments_ext_xml(comments_ext_xml)?
+
+    // Compute starting comment ID strictly above max numeric w:id in BOTH doc_xml and comments_xml.
+    let has_any_id = doc.has_w_id || comments.has_w_id
+    let base_id: u64 = 0
+    if doc.has_w_id && doc.max_w_id > base_id { base_id = doc.max_w_id }
+    if comments.has_w_id && comments.max_w_id > base_id { base_id = comments.max_w_id }
+    let needed = requests.len()
+    if doc.w_id_overflow || comments.w_id_overflow || base_id > MAX_COMMENT_ID || needed > MAX_COMMENT_ID - base_id {
+        fail make_err("id_overflow", "cannot allocate $needed comment IDs within signed 32-bit ceiling ($MAX_COMMENT_ID)")
+    }
+    let next_id: u64 = if has_any_id { base_id + 1 } else { 1 }
+
+    // Seed unique w14:paraId pool from existing comments.xml and commentsExtended.xml.
+    let used_para_ids: Set<str> = Set.new()
+    let max_para_num: u64 = 0
+    for pid in comments.used_para_ids.items_view() {
+        let _ = used_para_ids.insert(pid.clone())
+    }
+    if comments.max_para_id_num > max_para_num { max_para_num = comments.max_para_id_num }
+    for pid in ext.used_para_ids.items_view() {
+        let _ = used_para_ids.insert(pid.clone())
+    }
+    if ext.max_para_id_num > max_para_num { max_para_num = ext.max_para_id_num }
+    let next_para_num: u64 = if max_para_num >= MAX_PARA_ID { 1 } else { max_para_num + 1 }
+
+    let initials = derive_initials(author)
+    let comment_ids: Vec<u64> = []
+    let doc_patches: Vec<BytePatch> = []
+    let resolved_anchors: Vec<ResolvedAnchor> = []
+    let new_comments_buf = std.bytes.Bytes.new()
+    let new_ext_buf = std.bytes.Bytes.new()
+    let create_fresh_comments = comments_xml.len() == 0
+    let need_w14_on_p = !create_fresh_comments && !comments.has_w14_ns
+    let has_ext = comments_ext_xml.len() > 0
+    let has_any_reply: bool = false
+    for ri in 0..requests.len() {
+        if requests[ri].reply_to_comment_id.is_some() {
+            has_any_reply = true
+            break
+        }
+    }
+    let create_fresh_ext = !has_ext && has_any_reply
+    let emit_ext = has_ext || create_fresh_ext
+    let added_ext_para_ids: Set<str> = Set.new()
+    for ei in 0..ext.entries.len() {
+        if !ext.entries[ei].para_id_upper.is_empty() {
+            let _ = added_ext_para_ids.insert(ext.entries[ei].para_id_upper.clone())
+        }
+    }
+
+    for ri in 0..requests.len() {
+        let req = requests[ri]
+        validate_comment_text(req.text)?
+
+        if req.reply_to_comment_id.is_some() && (req.paragraph_index.is_some() || req.anchor_text.is_some()) {
+            fail make_err("ambiguous_comment_request", "request #$ri cannot specify both reply_to_comment_id and paragraph_index/anchor_text")
+        }
+
+        let new_id = next_id
+        next_id += 1
+        comment_ids.push(new_id)
+        let new_id_str = "$new_id"
+        let new_para_id = allocate_para_id(mut used_para_ids, mut next_para_num)?
+
+        let parent_para_id_str: str = ""
+        match req.reply_to_comment_id {
+            .Some(raw_pid) => {
+                let pid_trim = raw_pid.trim()
+                if pid_trim.is_empty() {
+                    fail make_err("invalid_reply_target", "request #$ri has empty reply_to_comment_id")
+                }
+                let pid_norm = normalize_decimal_id(pid_trim)
+
+                // Find parent comment in comments.xml.
+                let found_c: Option<u64> = .None
+                for ci in 0..comments.comments.len() {
+                    if comments.comments[ci].id_norm == pid_norm {
+                        found_c = .Some(ci)
+                        break
+                    }
+                }
+                let parent_ci = match found_c {
+                    .Some(idx) => idx,
+                    .None => fail make_err("comment_not_found", "parent comment w:id=\"$pid_trim\" not found in word/comments.xml"),
+                }
+                let parent_para_id = comments.comments[parent_ci].para_id.clone()
+                if parent_para_id.is_empty() {
+                    fail make_err("threading_unavailable", "parent comment lacks w14:paraId; cannot create threaded reply")
+                }
+
+                // Walk commentsExtended.xml to the thread root so reply-to-reply stays flat (with cycle guard).
+                let root_para_id = parent_para_id.clone()
+                let root_upper = comments.comments[parent_ci].para_id_upper.clone()
+                let visited: Set<str> = Set.new()
+                while visited.insert(root_upper.clone()) {
+                    let next_parent_upper: str = ""
+                    for ei in 0..ext.entries.len() {
+                        let e = ext.entries[ei]
+                        if e.para_id_upper == root_upper {
+                            if !e.para_id_parent_upper.is_empty() && e.para_id_parent_upper != root_upper {
+                                next_parent_upper = e.para_id_parent_upper.clone()
+                            }
+                            break
+                        }
+                    }
+                    if next_parent_upper.is_empty() || visited.contains(next_parent_upper) {
+                        break
+                    }
+                    root_upper = next_parent_upper.clone()
+                    let resolved_raw = next_parent_upper.clone()
+                    for ci in 0..comments.comments.len() {
+                        if comments.comments[ci].para_id_upper == root_upper && !comments.comments[ci].para_id.is_empty() {
+                            resolved_raw = comments.comments[ci].para_id.clone()
+                            break
+                        }
+                    }
+                    root_para_id = resolved_raw
+                }
+                parent_para_id_str = root_para_id
+
+                // Find parent commentReference in doc_xml.
+                let found_ref: Option<u64> = .None
+                for di in 0..doc.comment_refs.len() {
+                    if doc.comment_refs[di].id_norm == pid_norm {
+                        found_ref = .Some(di)
+                        break
+                    }
+                }
+                let parent_ref = match found_ref {
+                    .Some(idx) => doc.comment_refs[idx],
+                    .None => fail make_err("comment_not_found", "parent commentReference w:id=\"$pid_trim\" not found in word/document.xml"),
+                }
+
+                let insert_at = if parent_ref.in_run && parent_ref.run_end > 0 {
+                    parent_ref.run_end
+                } else {
+                    parent_ref.ref_end
+                }
+                let reply_xml = "<w:commentRangeStart w:id=\"$new_id_str\"/><w:commentRangeEnd w:id=\"$new_id_str\"/><w:r><w:commentReference w:id=\"$new_id_str\"/></w:r>"
+                doc_patches.push(BytePatch {
+                    start: insert_at,
+                    end: insert_at,
+                    replacement: std.bytes.of_str(reply_xml),
+                })
+            }
+            .None => {
+                let p_idx = match req.paragraph_index {
+                    .Some(v) => v,
+                    .None => fail make_err("missing_paragraph_index", "request #$ri requires paragraph_index for a new anchored comment"),
+                }
+                let anchor = match req.anchor_text {
+                    .Some(v) => v,
+                    .None => fail make_err("missing_anchor_text", "request #$ri requires anchor_text for a new anchored comment"),
+                }
+                if anchor.is_empty() {
+                    fail make_err("missing_anchor_text", "request #$ri has empty anchor_text")
+                }
+                if p_idx >= doc.paragraphs.len() {
+                    fail make_err("invalid_paragraph_index", "paragraph_index $p_idx is out of range (document has ${doc.paragraphs.len()} paragraphs)")
+                }
+                let p = doc.paragraphs[p_idx]
+                let matches: Vec<SegMatch> = []
+                for si in 0..p.segments.len() {
+                    let (seg_text, _, _) = build_seg_text(p.segments[si])
+                    find_all_matches(seg_text, anchor, si, mut matches)
+                }
+                if matches.len() == 0 {
+                    if p.raw_text.contains(anchor) {
+                        fail make_err("barrier_crossing", "request #$ri anchor_text in paragraph $p_idx crosses or touches a protected barrier")
+                    }
+                    fail make_err("not_found", "request #$ri anchor_text not found in paragraph $p_idx")
+                }
+                if matches.len() > 1 {
+                    fail make_err("ambiguous_match", "request #$ri anchor_text matched ${matches.len()} locations in paragraph $p_idx; provide more context")
+                }
+                let m = matches[0]
+                resolved_anchors.push(ResolvedAnchor {
+                    new_id,
+                    paragraph_index: p_idx,
+                    seg_index: m.seg_index,
+                    byte_start: m.byte_start,
+                    byte_end: m.byte_end,
+                })
+            }
+        }
+
+        // Build `<w:comment>` entry.
+        push_comment_element_xml(
+            mut new_comments_buf,
+            new_id_str,
+            author,
+            iso_date,
+            initials,
+            new_para_id,
+            need_w14_on_p,
+            req.text,
+        )
+
+        // Build `<w15:commentEx>` entry if commentsExtended.xml is present or being created for replies.
+        if emit_ext {
+            if !parent_para_id_str.is_empty() {
+                let ppid_up = to_upper_ascii(parent_para_id_str)
+                if !ppid_up.is_empty() && added_ext_para_ids.insert(ppid_up) {
+                    new_ext_buf.push_str("<w15:commentEx w15:paraId=\"")
+                    xml.escape_attr(mut new_ext_buf, parent_para_id_str)
+                    new_ext_buf.push_str("\" w15:done=\"0\"/>")
+                }
+            }
+            new_ext_buf.push_str("<w15:commentEx w15:paraId=\"")
+            new_ext_buf.push_str(new_para_id)
+            new_ext_buf.push_str("\"")
+            if !parent_para_id_str.is_empty() {
+                new_ext_buf.push_str(" w15:paraIdParent=\"")
+                xml.escape_attr(mut new_ext_buf, parent_para_id_str)
+                new_ext_buf.push_str("\"")
+            }
+            new_ext_buf.push_str(" w15:done=\"0\"/>")
+            let _ = added_ext_para_ids.insert(to_upper_ascii(new_para_id))
+        }
+    }
+
+    // Sort & validate non-overlapping anchored comments, then group those sharing any `<w:r>`.
+    resolved_anchors.sort_by { a, b =>
+        if a.paragraph_index < b.paragraph_index {
+            .Less
+        } else if a.paragraph_index > b.paragraph_index {
+            .Greater
+        } else if a.seg_index < b.seg_index {
+            .Less
+        } else if a.seg_index > b.seg_index {
+            .Greater
+        } else if a.byte_start < b.byte_start {
+            .Less
+        } else if a.byte_start > b.byte_start {
+            .Greater
+        } else if a.byte_end < b.byte_end {
+            .Less
+        } else if a.byte_end > b.byte_end {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    for ai in 1..resolved_anchors.len() {
+        let prev = resolved_anchors[ai - 1]
+        let cur = resolved_anchors[ai]
+        if prev.paragraph_index == cur.paragraph_index &&
+           prev.seg_index == cur.seg_index &&
+           prev.byte_end > cur.byte_start {
+            fail make_err("overlapping_comments", "two comments overlap in paragraph ${cur.paragraph_index} segment ${cur.seg_index}")
+        }
+    }
+
+    let gi: u64 = 0
+    while gi < resolved_anchors.len() {
+        let first = resolved_anchors[gi]
+        let seg = doc.paragraphs[first.paragraph_index].segments[first.seg_index]
+        let (_, r_starts, r_ends) = build_seg_text(seg)
+        let (group_start_ri, group_end_ri) = touched_run_range(r_starts, r_ends, first.byte_start, first.byte_end)
+        let g_end = gi + 1
+        while g_end < resolved_anchors.len() {
+            let nxt = resolved_anchors[g_end]
+            if nxt.paragraph_index != first.paragraph_index || nxt.seg_index != first.seg_index {
+                break
+            }
+            let (ns, ne) = touched_run_range(r_starts, r_ends, nxt.byte_start, nxt.byte_end)
+            if ns <= group_end_ri {
+                if ne > group_end_ri { group_end_ri = ne }
+                g_end += 1
+            } else {
+                break
+            }
+        }
+
+        let out = std.bytes.Bytes.new()
+        let cur_pos = r_starts[group_start_ri]
+        for ei in gi..g_end {
+            let ra = resolved_anchors[ei]
+            if ra.byte_start > cur_pos {
+                emit_runs_slice(mut out, doc_xml, seg, r_starts, r_ends, cur_pos, ra.byte_start)
+            }
+            out.push_str("<w:commentRangeStart w:id=\"${ra.new_id}\"/>")
+            emit_runs_slice(mut out, doc_xml, seg, r_starts, r_ends, ra.byte_start, ra.byte_end)
+            out.push_str("<w:commentRangeEnd w:id=\"${ra.new_id}\"/><w:r><w:commentReference w:id=\"${ra.new_id}\"/></w:r>")
+            cur_pos = ra.byte_end
+        }
+        if cur_pos < r_ends[group_end_ri] {
+            emit_runs_slice(mut out, doc_xml, seg, r_starts, r_ends, cur_pos, r_ends[group_end_ri])
+        }
+
+        doc_patches.push(BytePatch {
+            start: seg.runs[group_start_ri].xml_start,
+            end: seg.runs[group_end_ri].xml_end,
+            replacement: std.bytes.Bytes.into_vec(move out),
+        })
+        gi = g_end
+    }
+
+    let updated_doc = apply_byte_patches(doc_xml, mut doc_patches)
+
+    let updated_comments: Vec<u8> = if create_fresh_comments {
+        let fresh = std.bytes.Bytes.new()
+        fresh.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><w:comments xmlns:w=\"")
+        fresh.push_str(WML_NS)
+        fresh.push_str("\" xmlns:w14=\"")
+        fresh.push_str(W14_NS)
+        fresh.push_str("\" xmlns:mc=\"")
+        fresh.push_str(MC_NS)
+        fresh.push_str("\" mc:Ignorable=\"w14\">")
+        fresh.push_bytes(new_comments_buf.view_of())
+        fresh.push_str("</w:comments>")
+        std.bytes.Bytes.into_vec(move fresh)
+    } else {
+        splice_before_root_close(
+            comments_xml,
+            comments.is_self_closing_root,
+            comments.root_end,
+            comments.close_tag_start,
+            "w:comments",
+            new_comments_buf.view_of(),
+        )
+    }
+
+    let updated_ext: Option<Vec<u8>> = if create_fresh_ext {
+        let fresh_ext = std.bytes.Bytes.new()
+        fresh_ext.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><w15:commentsEx xmlns:w15=\"")
+        fresh_ext.push_str(W15_NS)
+        fresh_ext.push_str("\">")
+        fresh_ext.push_bytes(new_ext_buf.view_of())
+        fresh_ext.push_str("</w15:commentsEx>")
+        .Some(std.bytes.Bytes.into_vec(move fresh_ext))
+    } else if has_ext {
+        .Some(splice_before_root_close(
+            comments_ext_xml,
+            ext.is_self_closing_root,
+            ext.root_end,
+            ext.close_tag_start,
+            "w15:commentsEx",
+            new_ext_buf.view_of(),
+        ))
+    } else {
+        .None
+    }
+
+    CommentsPatchResult {
+        doc_xml: updated_doc,
+        comments_xml: updated_comments,
+        comments_ext_xml: updated_ext,
+        comment_ids,
+        date: iso_date.clone(),
+        deleted_para_id: "",
+    }
+}
+
+/// Edit (replace text) or delete a comment authored by `author`.
+pub fn edit_comment(
+    doc_xml: [u8],
+    comments_xml: [u8],
+    comments_ext_xml: [u8],
+    comment_id: str,
+    author: str,
+    iso_date: str,
+    action: str,
+    new_text: Option<str>,
+) -> CommentsPatchResult fails { CommentError } {
+    validate_author_date(author, iso_date)?
+    if action != "replace" && action != "delete" {
+        fail make_err("invalid_action", "unsupported action \"$action\"; expected \"replace\" or \"delete\"")
+    }
+    if comments_xml.len() == 0 {
+        fail make_err("comment_not_found", "comment w:id=\"$comment_id\" not found (word/comments.xml is empty)")
+    }
+
+    let doc = parse_doc_for_comments(doc_xml)?
+    if doc.ns_errors.len() > 0 {
+        fail make_err("unsupported_namespace", "refusing to edit: ${std.text.join(doc.ns_errors, "; ")}")
+    }
+
+    let comments = parse_comments_xml(comments_xml)?
+    let ext = parse_comments_ext_xml(comments_ext_xml)?
+    let target_norm = normalize_decimal_id(comment_id)
+
+    let found_idx: Option<u64> = .None
+    for ci in 0..comments.comments.len() {
+        if comments.comments[ci].id_norm == target_norm {
+            found_idx = .Some(ci)
+            break
+        }
+    }
+    let target = match found_idx {
+        .Some(idx) => comments.comments[idx],
+        .None => fail make_err("comment_not_found", "comment w:id=\"$comment_id\" not found"),
+    }
+
+    if target.author != author {
+        fail make_err("author_mismatch", "comment w:id=\"${target.id}\" belongs to \"${target.author}\", not \"$author\"")
+    }
+
+    let comment_ids: Vec<u64> = []
+    if parse_u64_strict(target.id) is .Some(id_num) {
+        comment_ids.push(id_num)
+    }
+
+    if action == "replace" {
+        let txt = match new_text {
+            .Some(t) => t,
+            .None => fail make_err("empty_comment_text", "replace action requires non-empty new_text"),
+        }
+        validate_comment_text(txt)?
+
+        let rep = std.bytes.Bytes.new()
+        push_comment_element_xml(
+            mut rep,
+            target.id,
+            target.author,
+            iso_date,
+            target.initials,
+            target.para_id,
+            !comments.has_w14_ns && !target.para_id.is_empty(),
+            txt,
+        )
+        let cm_patches: Vec<BytePatch> = [BytePatch {
+            start: target.xml_start,
+            end: target.xml_end,
+            replacement: std.bytes.Bytes.into_vec(move rep),
+        }]
+        let updated_comments = apply_byte_patches(comments_xml, mut cm_patches)
+        let doc_copy = std.bytes.Bytes.new()
+        doc_copy.push_bytes(doc_xml)
+        let ext_opt: Option<Vec<u8>> = if comments_ext_xml.len() > 0 {
+            let ext_copy = std.bytes.Bytes.new()
+            ext_copy.push_bytes(comments_ext_xml)
+            .Some(std.bytes.Bytes.into_vec(move ext_copy))
+        } else {
+            .None
+        }
+        return CommentsPatchResult {
+            doc_xml: std.bytes.Bytes.into_vec(move doc_copy),
+            comments_xml: updated_comments,
+            comments_ext_xml: ext_opt,
+            comment_ids,
+            date: iso_date.clone(),
+            deleted_para_id: "",
+        }
+    }
+
+    // action == "delete"
+    if comments_ext_xml.len() > 0 && !target.para_id_upper.is_empty() {
+        for ei in 0..ext.entries.len() {
+            let e = ext.entries[ei]
+            if e.para_id_parent_upper == target.para_id_upper && e.para_id_upper != target.para_id_upper {
+                fail make_err("has_replies", "cannot delete comment w:id=\"${target.id}\" because it has existing replies")
+            }
+        }
+    }
+
+    // Remove `<w:comment>...</w:comment>` from comments.xml.
+    let cm_del_patches: Vec<BytePatch> = [BytePatch {
+        start: target.xml_start,
+        end: target.xml_end,
+        replacement: [],
+    }]
+    let updated_comments = apply_byte_patches(comments_xml, mut cm_del_patches)
+
+    // Remove rangeStart, rangeEnd, and commentReference (or its sole enclosing <w:r>) from doc_xml.
+    let doc_patches: Vec<BytePatch> = []
+    for i in 0..doc.range_starts.len() {
+        let m = doc.range_starts[i]
+        if m.id_norm == target_norm {
+            doc_patches.push(BytePatch { start: m.start, end: m.end, replacement: [] })
+        }
+    }
+    for i in 0..doc.range_ends.len() {
+        let m = doc.range_ends[i]
+        if m.id_norm == target_norm {
+            doc_patches.push(BytePatch { start: m.start, end: m.end, replacement: [] })
+        }
+    }
+    for i in 0..doc.comment_refs.len() {
+        let r = doc.comment_refs[i]
+        if r.id_norm == target_norm {
+            if r.in_run && r.run_end > r.run_start && !r.run_has_other_content {
+                doc_patches.push(BytePatch { start: r.run_start, end: r.run_end, replacement: [] })
+            } else {
+                doc_patches.push(BytePatch { start: r.ref_start, end: r.ref_end, replacement: [] })
+            }
+        }
+    }
+    let updated_doc = apply_byte_patches(doc_xml, mut doc_patches)
+
+    // Remove matching `<w15:commentEx .../>` from commentsExtended.xml if present.
+    let updated_ext: Option<Vec<u8>> = if comments_ext_xml.len() > 0 {
+        let ext_patches: Vec<BytePatch> = []
+        if !target.para_id_upper.is_empty() {
+            for ei in 0..ext.entries.len() {
+                let e = ext.entries[ei]
+                if e.para_id_upper == target.para_id_upper {
+                    ext_patches.push(BytePatch { start: e.xml_start, end: e.xml_end, replacement: [] })
+                }
+            }
+        }
+        .Some(apply_byte_patches(comments_ext_xml, mut ext_patches))
+    } else {
+        .None
+    }
+
+    CommentsPatchResult {
+        doc_xml: updated_doc,
+        comments_xml: updated_comments,
+        comments_ext_xml: updated_ext,
+        comment_ids,
+        date: iso_date.clone(),
+        deleted_para_id: target.para_id.clone(),
+    }
+}
+
+/// Remove matching modern comment metadata entries from `word/commentsIds.xml` and
+/// `word/commentsExtensible.xml` when deleting a comment with `para_id`.
+pub fn remove_modern_comment_metadata(
+    comments_ids_xml: [u8],
+    comments_extensible_xml: [u8],
+    para_id: str,
+) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    let target_upper = to_upper_ascii(para_id.trim())
+    if target_upper.is_empty() {
+        return (.None, .None)
+    }
+
+    let durable_ids: Set<str> = Set.new()
+    let updated_ids: Option<Vec<u8>> = if comments_ids_xml.len() > 0 {
+        let scanner = xml.Scanner.new()
+        scanner.push(comments_ids_xml)
+        scanner.finish()
+
+        let patches: Vec<BytePatch> = []
+        let in_entry: bool = false
+        let entry_depth: u64 = 0
+        let entry_start: u64 = 0
+        let entry_matches: bool = false
+        let entry_durable_upper: str = ""
+        let scan_ok: bool = true
+
+        while true {
+            let step_res: Result<xml.Step, xml.Error> = try { scanner.next()? }
+            let step = match step_res {
+                .Ok(s) => s,
+                .Err(_) => {
+                    scan_ok = false
+                    break
+                }
+            }
+            match step {
+                .Token { token } => match token.kind {
+                    .StartTag | .EmptyTag => {
+                        let is_empty = token.kind is .EmptyTag
+                        let q = qname_str(token, comments_ids_xml)
+                        if q == "w16cid:commentId" && !in_entry {
+                            let pid_up = to_upper_ascii((attr_q(token, comments_ids_xml, "w16cid:paraId") ?? "").trim())
+                            let did_up = to_upper_ascii((attr_q(token, comments_ids_xml, "w16cid:durableId") ?? "").trim())
+                            let matches = pid_up == target_upper
+                            if is_empty {
+                                if matches {
+                                    if !did_up.is_empty() {
+                                        let _ = durable_ids.insert(did_up)
+                                    }
+                                    patches.push(BytePatch { start: token.start, end: token.end, replacement: [] })
+                                }
+                            } else {
+                                in_entry = true
+                                entry_depth = 1
+                                entry_start = token.start
+                                entry_matches = matches
+                                entry_durable_upper = did_up
+                            }
+                        } else if in_entry && !is_empty {
+                            entry_depth += 1
+                        }
+                    }
+                    .EndTag => {
+                        if in_entry {
+                            if entry_depth > 0 { entry_depth -= 1 }
+                            if entry_depth == 0 {
+                                if entry_matches {
+                                    if !entry_durable_upper.is_empty() {
+                                        let _ = durable_ids.insert(entry_durable_upper.clone())
+                                    }
+                                    patches.push(BytePatch { start: entry_start, end: token.end, replacement: [] })
+                                }
+                                in_entry = false
+                                entry_matches = false
+                                entry_durable_upper = ""
+                            }
+                        }
+                    }
+                    .Text | .Cdata | .Comment | .Pi | .Declaration => ()
+                }
+                .NeedMore | .Eof => break,
+            }
+        }
+
+        if scan_ok && patches.len() > 0 {
+            .Some(apply_byte_patches(comments_ids_xml, mut patches))
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    let updated_extensible: Option<Vec<u8>> = if comments_extensible_xml.len() > 0 && durable_ids.len() > 0 {
+        let scanner = xml.Scanner.new()
+        scanner.push(comments_extensible_xml)
+        scanner.finish()
+
+        let patches: Vec<BytePatch> = []
+        let in_entry: bool = false
+        let entry_depth: u64 = 0
+        let entry_start: u64 = 0
+        let entry_matches: bool = false
+        let scan_ok: bool = true
+
+        while true {
+            let step_res: Result<xml.Step, xml.Error> = try { scanner.next()? }
+            let step = match step_res {
+                .Ok(s) => s,
+                .Err(_) => {
+                    scan_ok = false
+                    break
+                }
+            }
+            match step {
+                .Token { token } => match token.kind {
+                    .StartTag | .EmptyTag => {
+                        let is_empty = token.kind is .EmptyTag
+                        let q = qname_str(token, comments_extensible_xml)
+                        if q == "w16cex:commentExtensible" && !in_entry {
+                            let did_up = to_upper_ascii((attr_q(token, comments_extensible_xml, "w16cex:durableId") ?? "").trim())
+                            let matches = !did_up.is_empty() && durable_ids.contains(did_up)
+                            if is_empty {
+                                if matches {
+                                    patches.push(BytePatch { start: token.start, end: token.end, replacement: [] })
+                                }
+                            } else {
+                                in_entry = true
+                                entry_depth = 1
+                                entry_start = token.start
+                                entry_matches = matches
+                            }
+                        } else if in_entry && !is_empty {
+                            entry_depth += 1
+                        }
+                    }
+                    .EndTag => {
+                        if in_entry {
+                            if entry_depth > 0 { entry_depth -= 1 }
+                            if entry_depth == 0 {
+                                if entry_matches {
+                                    patches.push(BytePatch { start: entry_start, end: token.end, replacement: [] })
+                                }
+                                in_entry = false
+                                entry_matches = false
+                            }
+                        }
+                    }
+                    .Text | .Cdata | .Comment | .Pi | .Declaration => ()
+                }
+                .NeedMore | .Eof => break,
+            }
+        }
+
+        if scan_ok && patches.len() > 0 {
+            .Some(apply_byte_patches(comments_extensible_xml, mut patches))
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    (updated_ids, updated_extensible)
+}
+
+fn ensure_content_type_override(content_types_xml: [u8], part_name: str, content_type: str) -> Vec<u8> {
+    let override_tag = "<Override PartName=\"$part_name\" ContentType=\"$content_type\"/>"
+    if content_types_xml.len() == 0 {
+        let fresh = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">$override_tag</Types>"
+        return std.bytes.of_str(fresh)
+    }
+
+    let scanner = xml.Scanner.new()
+    scanner.push(content_types_xml)
+    scanner.finish()
+
+    let already_present: bool = false
+    let stack: Vec<str> = []
+    let is_self_closing: bool = false
+    let root_end: u64 = 0
+    let close_tag_start: u64 = 0
+    let seen_root: bool = false
+
+    while true {
+        let step_res: Result<xml.Step, xml.Error> = try { scanner.next()? }
+        let step = match step_res {
+            .Ok(s) => s,
+            .Err(_) => break,
+        }
+        match step {
+            .Token { token } => match token.kind {
+                .StartTag | .EmptyTag => {
+                    let is_empty = token.kind is .EmptyTag
+                    let q = qname_str(token, content_types_xml)
+                    if stack.len() == 0 && !seen_root && q == "Types" {
+                        seen_root = true
+                        root_end = token.end
+                        if is_empty { is_self_closing = true }
+                    }
+                    if q == "Override" {
+                        if attr_q(token, content_types_xml, "PartName") is .Some(pn) {
+                            if pn == part_name {
+                                already_present = true
+                            }
+                        }
+                    }
+                    if !is_empty { stack.push(q) }
+                }
+                .EndTag => {
+                    let q = qname_str(token, content_types_xml)
+                    if stack.len() > 0 {
+                        let _ = try { stack.pop()? }
+                    }
+                    if stack.len() == 0 && q == "Types" {
+                        close_tag_start = token.start
+                    }
+                }
+                .Text | .Cdata | .Comment | .Pi | .Declaration => ()
+            }
+            .NeedMore | .Eof => break,
+        }
+    }
+
+    if already_present || !seen_root || (!is_self_closing && close_tag_start == 0) {
+        let copy = std.bytes.Bytes.new()
+        copy.push_bytes(content_types_xml)
+        return std.bytes.Bytes.into_vec(move copy)
+    }
+
+    let ins = std.bytes.of_str(override_tag)
+    splice_before_root_close(content_types_xml, is_self_closing, root_end, close_tag_start, "Types", ins.view_of())
+}
+
+/// Ensure `[Content_Types].xml` declares the Override entry for `/word/comments.xml`.
+pub fn ensure_comments_content_type(content_types_xml: [u8]) -> Vec<u8> {
+    ensure_content_type_override(content_types_xml, COMMENTS_PART_NAME, COMMENTS_CONTENT_TYPE)
+}
+
+/// Ensure `[Content_Types].xml` declares the Override entry for `/word/commentsExtended.xml`.
+pub fn ensure_comments_ext_content_type(content_types_xml: [u8]) -> Vec<u8> {
+    ensure_content_type_override(content_types_xml, COMMENTS_EXT_PART_NAME, COMMENTS_EXT_CONTENT_TYPE)
+}
+
+fn ensure_relationship(doc_rels_xml: [u8], rel_type: str, target: str) -> Vec<u8> {
+    if doc_rels_xml.len() == 0 {
+        let fresh = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"$rel_type\" Target=\"$target\"/></Relationships>"
+        return std.bytes.of_str(fresh)
+    }
+
+    let scanner = xml.Scanner.new()
+    scanner.push(doc_rels_xml)
+    scanner.finish()
+
+    let already_present: bool = false
+    let used_ids: Set<str> = Set.new()
+    let stack: Vec<str> = []
+    let is_self_closing: bool = false
+    let root_end: u64 = 0
+    let close_tag_start: u64 = 0
+    let seen_root: bool = false
+
+    while true {
+        let step_res: Result<xml.Step, xml.Error> = try { scanner.next()? }
+        let step = match step_res {
+            .Ok(s) => s,
+            .Err(_) => break,
+        }
+        match step {
+            .Token { token } => match token.kind {
+                .StartTag | .EmptyTag => {
+                    let is_empty = token.kind is .EmptyTag
+                    let q = qname_str(token, doc_rels_xml)
+                    if stack.len() == 0 && !seen_root && q == "Relationships" {
+                        seen_root = true
+                        root_end = token.end
+                        if is_empty { is_self_closing = true }
+                    }
+                    if q == "Relationship" {
+                        if attr_q(token, doc_rels_xml, "Type") is .Some(rt) {
+                            if rt == rel_type {
+                                already_present = true
+                            }
+                        }
+                        if attr_q(token, doc_rels_xml, "Id") is .Some(rid) {
+                            let _ = used_ids.insert(rid.clone())
+                        }
+                    }
+                    if !is_empty { stack.push(q) }
+                }
+                .EndTag => {
+                    let q = qname_str(token, doc_rels_xml)
+                    if stack.len() > 0 {
+                        let _ = try { stack.pop()? }
+                    }
+                    if stack.len() == 0 && q == "Relationships" {
+                        close_tag_start = token.start
+                    }
+                }
+                .Text | .Cdata | .Comment | .Pi | .Declaration => ()
+            }
+            .NeedMore | .Eof => break,
+        }
+    }
+
+    if already_present || !seen_root || (!is_self_closing && close_tag_start == 0) {
+        let copy = std.bytes.Bytes.new()
+        copy.push_bytes(doc_rels_xml)
+        return std.bytes.Bytes.into_vec(move copy)
+    }
+
+    let next_n: u64 = 1
+    let new_rid = "rId$next_n"
+    while used_ids.contains(new_rid) {
+        next_n += 1
+        new_rid = "rId$next_n"
+    }
+
+    let rel_tag = "<Relationship Id=\"$new_rid\" Type=\"$rel_type\" Target=\"$target\"/>"
+    let ins = std.bytes.of_str(rel_tag)
+    splice_before_root_close(doc_rels_xml, is_self_closing, root_end, close_tag_start, "Relationships", ins.view_of())
+}
+
+/// Ensure `word/_rels/document.xml.rels` contains a relationship entry for `/word/comments.xml`.
+pub fn ensure_comments_rel(doc_rels_xml: [u8]) -> Vec<u8> {
+    ensure_relationship(doc_rels_xml, COMMENTS_REL_TYPE, COMMENTS_PART_NAME)
+}
+
+/// Ensure `word/_rels/document.xml.rels` contains a relationship entry for `/word/commentsExtended.xml`.
+pub fn ensure_comments_ext_rel(doc_rels_xml: [u8]) -> Vec<u8> {
+    ensure_relationship(doc_rels_xml, COMMENTS_EXT_REL_TYPE, COMMENTS_EXT_PART_NAME)
+}

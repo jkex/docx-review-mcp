@@ -1,0 +1,2337 @@
+namespace docx_mcp.ooxml;
+
+/// Structured error returned by pure OOXML inspection and patching routines.
+@derive(Eq, Show)
+pub struct OoxmlError {
+    pub code: str
+    pub message: str
+}
+
+/// One proposed plain-text edit targeting a single top-level body paragraph.
+@derive(Eq, Show, std.Json)
+pub struct ChangeRequest {
+    pub paragraph_index: u64
+    pub before: str
+    pub after: str
+}
+
+/// Heading entry returned in `OutlineReport`.
+@derive(Eq, Show, std.Json)
+pub struct HeadingInfo {
+    pub paragraph_index: u64
+    pub style: str
+    pub level: u64
+    pub text: str
+}
+
+/// Bookmark entry returned in `OutlineReport`.
+@derive(Eq, Show, std.Json)
+pub struct BookmarkInfo {
+    pub id: str
+    pub name: str
+    pub paragraph_index: u64
+}
+
+/// Zotero complex field summary returned in `OutlineReport`.
+@derive(Eq, Show, std.Json)
+pub struct ZoteroFieldInfo {
+    pub kind: str
+    pub start_paragraph: u64
+    pub end_paragraph: u64
+    pub display_text: str
+    pub has_separate: bool
+}
+
+/// Existing tracked revision marker summary returned in `OutlineReport`.
+@derive(Eq, Show, std.Json)
+pub struct RevisionInfo {
+    pub kind: str
+    pub id: str
+    pub author: str
+    pub date: str
+    pub paragraph_index: u64
+}
+
+/// Document structure summary produced by `outline`.
+@derive(Eq, Show, std.Json)
+pub struct OutlineReport {
+    pub paragraph_count: u64
+    pub headings: Vec<HeadingInfo>
+    pub bookmarks: Vec<BookmarkInfo>
+    pub zotero_fields: Vec<ZoteroFieldInfo>
+    pub existing_revisions: Vec<RevisionInfo>
+}
+
+/// Projected view of one top-level body paragraph.
+@derive(Eq, Show, std.Json)
+pub struct ParagraphView {
+    pub paragraph_index: u64
+    pub style: str
+    pub text: str
+}
+
+/// Result of `read_paragraphs`.
+@derive(Eq, Show, std.Json)
+pub struct ReadResult {
+    pub total_paragraphs: u64
+    pub start_p: u64
+    pub end_p: u64
+    pub paragraphs: Vec<ParagraphView>
+}
+
+/// Applied patch metadata returned alongside patched `word/document.xml` bytes.
+@derive(Eq, Show, std.Json)
+pub struct PatchMeta {
+    pub applied_count: u64
+    pub revision_ids: Vec<u64>
+    pub date: str
+}
+
+/// Result of `suggest_changes`.
+pub struct PatchResult {
+    pub xml_bytes: Vec<u8>
+    pub meta: PatchMeta
+}
+
+/// Result of `validate_document`.
+@derive(Eq, Show, std.Json)
+pub struct ValidationReport {
+    pub valid: bool
+    pub errors: Vec<str>
+    pub warnings: Vec<str>
+    pub paragraph_count: u64
+    pub bookmark_count: u64
+    pub field_count: u64
+    pub zotero_field_count: u64
+    pub revision_count: u64
+}
+
+/// Internal error helper.
+fn make_err(code: str, message: str) -> OoxmlError {
+    OoxmlError { code: code.clone(), message: message.clone() }
+}
+
+/// The only WordprocessingML namespace this tool understands; it must be bound to prefix `w`.
+const WML_NS: str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+
+/// Prefix of OOXML Strict relationship and namespace URIs (unsupported).
+const STRICT_OOXML_PREFIX: str = "http://purl.oclc.org/ooxml/"
+
+/// Maximum length of `w:author` in Unicode scalar values (MS-OI29500).
+const MAX_AUTHOR_CHARS: u64 = 255
+
+/// Highest revision `w:id` ever allocated (Word stores revision IDs as signed 32-bit integers).
+const MAX_REVISION_ID: u64 = 2147483647
+
+/// Internal text run within a barrier-free segment of a top-level paragraph.
+struct PlainRun {
+    xml_start: u64
+    xml_end: u64
+    has_rpr: bool
+    rpr_start: u64
+    rpr_end: u64
+    text: str
+}
+
+/// One contiguous barrier-free run sequence within a top-level paragraph.
+struct Segment {
+    runs: Vec<PlainRun>
+}
+
+/// Placeholder slot inside a paragraph's projected parts list (for backpatching complex fields).
+@derive(Copy)
+struct PartSlot {
+    paragraph_index: u64
+    part_index: u64
+}
+
+/// Tracked complex field (`w:fldChar`) across paragraphs.
+struct FieldState {
+    phase: u8
+    has_separate: bool
+    instr: str
+    display: str
+    start_paragraph: u64
+    slots: Vec<PartSlot>
+}
+
+/// Completed field record (complex or simple).
+struct FieldRecord {
+    kind: str
+    is_complex: bool
+    has_separate: bool
+    is_zotero: bool
+    zotero_kind: str
+    instr: str
+    display_text: str
+    start_paragraph: u64
+    end_paragraph: u64
+    ref_target: Option<str>
+}
+
+/// Parsed top-level `<w:p>` representation.
+struct ParsedParagraph {
+    paragraph_index: u64
+    style: str
+    outline_lvl: Option<u64>
+    parts: Vec<str>
+    raw_text: str
+    segments: Vec<Segment>
+}
+
+/// Convert accumulated (already entity-decoded) `Bytes` to `str`, replacing malformed UTF-8
+/// with U+FFFD without ever decoding XML entities a second time.
+fn bytes_to_str(b: std.bytes.Bytes) -> str {
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+fn ParsedParagraph.projected_text(p: ParsedParagraph) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..p.parts.len() {
+        out.push_str(p.parts[i])
+    }
+    bytes_to_str(out)
+}
+
+fn ParsedParagraph.flush_segment(mut p: ParsedParagraph, mut pending: Vec<PlainRun>) {
+    if pending.len() > 0 {
+        let moved = std.mem.take(mut pending)
+        p.segments.push(Segment { runs: moved })
+    }
+}
+
+/// Complete parse result for one scan of `word/document.xml`.
+struct ParsedDoc {
+    paragraphs: Vec<ParsedParagraph>
+    bookmarks: Vec<BookmarkInfo>
+    fields: Vec<FieldRecord>
+    revisions: Vec<RevisionInfo>
+    max_w_id: u64
+    has_w_id: bool
+    w_id_overflow: bool
+    ns_errors: Vec<str>
+    tag_errors: Vec<str>
+    field_errors: Vec<str>
+    id_errors: Vec<str>
+    bookmark_start_ids: Vec<str>
+    bookmark_end_ids: Vec<str>
+    comment_start_ids: Vec<str>
+    comment_end_ids: Vec<str>
+}
+
+/// Active candidate `<w:r>` state inside a top-level paragraph.
+struct ActiveRun {
+    active: bool
+    xml_start: u64
+    depth: u64
+    has_rpr: bool
+    rpr_start: u64
+    rpr_end: u64
+    in_rpr: bool
+    rpr_depth: u64
+    in_t: bool
+    has_t: bool
+    invalid: bool
+    text: std.bytes.Bytes
+    display: std.bytes.Bytes
+}
+
+fn ActiveRun.empty() -> ActiveRun {
+    ActiveRun {
+        active: false,
+        xml_start: 0,
+        depth: 0,
+        has_rpr: false,
+        rpr_start: 0,
+        rpr_end: 0,
+        in_rpr: false,
+        rpr_depth: 0,
+        in_t: false,
+        has_t: false,
+        invalid: false,
+        text: std.bytes.Bytes.new(),
+        display: std.bytes.Bytes.new(),
+    }
+}
+
+/// Active non-editable inline wrapper (`w:hyperlink`, `w:sdt`, `w:ins`, `w:moveTo`) whose visible
+/// `<w:t>` text is emitted into `cur_p.parts` between open and close markers.
+struct WrapEntry {
+    stack_depth: u64
+    close_marker: str
+}
+
+/// Active Zotero bookmark span (`ZOTERO_BREF_*`, etc.) tracked across paragraphs.
+struct ZoteroBookmarkState {
+    id: str
+    kind: str
+    start_paragraph: u64
+}
+
+/// Saved revision-nesting scope pushed when entering a text box (`w:txbxContent` or `v:textbox`)
+/// so inner text box revisions validate independently from enclosing paragraphs.
+struct RevScope {
+    ins_depth: u64
+    del_depth: u64
+    ins_del_stack: Vec<u8>
+}
+
+/// Byte slice comparison against a UTF-8 string literal.
+fn bytes_eq(a: [u8], s: str) -> bool {
+    if a.len() != s.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != s.byte(i) { return false }
+    }
+    true
+}
+
+/// Copy a byte range from `buf` into an owned UTF-8 string (invalid bytes become U+FFFD).
+fn slice_str(buf: [u8], start: u64, end: u64) -> str {
+    std.text.from_utf8_lossy(buf[start..end])
+}
+
+/// Check whether a byte is ASCII whitespace as used inside field instructions.
+fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+/// Check whether `s` is a non-empty run of ASCII decimal digits.
+fn is_decimal_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+/// Canonical form of a `w:id` value: decimal IDs lose surrounding whitespace, an optional
+/// leading `'+'`, and leading zeros (so `"+01"`, `"01"`, and `"1"` collide, as Word treats them
+/// as the same integer); other values stay as-is.
+fn normalize_decimal_id(s: str) -> str {
+    let t = s.trim()
+    let unsigned = if t.len() > 0 && t.byte(0) == '+' {
+        t[1..t.len()].clone()
+    } else {
+        t.clone()
+    }
+    if !is_decimal_digits(unsigned) { return s.clone() }
+    let i: u64 = 0
+    while i + 1 < unsigned.len() && unsigned.byte(i) == '0' {
+        i += 1
+    }
+    unsigned[i..unsigned.len()].clone()
+}
+
+/// Return true if `tok` carries a default `xmlns` or prefixed `xmlns:*` declaration.
+fn has_xmlns_decl(tok: xml.Token, buf: [u8]) -> bool {
+    let attrs = tok.attrs(buf)
+    while true {
+        let .Some(a) = attrs.next(buf) else { break }
+        let aq = a.qualified(buf)
+        if bytes_eq(aq, "xmlns") || (aq.len() > 6 && bytes_eq(a.prefix(buf), "xmlns")) {
+            return true
+        }
+    }
+    false
+}
+
+/// Record namespace declarations on one tag that this tool cannot handle safely: the
+/// WordprocessingML namespace bound to any prefix other than `w` (or as the default namespace),
+/// and prefix `w` bound to any other namespace. Fails immediately with `strict_ooxml_unsupported`
+/// if any `xmlns` / `xmlns:*` value starts with `http://purl.oclc.org/ooxml/`.
+fn check_namespace_decls(tok: xml.Token, buf: [u8], q: str, mut errs: Vec<str>) fails { OoxmlError } {
+    let attrs = tok.attrs(buf)
+    while true {
+        let .Some(a) = attrs.next(buf) else { break }
+        let aq = a.qualified(buf)
+        if bytes_eq(aq, "xmlns") {
+            let val = a.value(buf)
+            if val.starts_with(STRICT_OOXML_PREFIX) {
+                fail make_err("strict_ooxml_unsupported", "OOXML Strict packages (purl.oclc.org) are not supported")
+            } else if val == WML_NS {
+                errs.push("Default namespace bound to WordprocessingML on <$q> is unsupported (only prefix 'w' is supported)")
+            }
+        } else if aq.len() > 6 && bytes_eq(a.prefix(buf), "xmlns") {
+            let prefix = slice_str(aq, 6, aq.len())
+            let val = a.value(buf)
+            if val.starts_with(STRICT_OOXML_PREFIX) {
+                fail make_err("strict_ooxml_unsupported", "OOXML Strict packages (purl.oclc.org) are not supported")
+            } else if prefix == "w" {
+                if val != WML_NS {
+                    errs.push("Prefix 'w' bound to unsupported namespace \"$val\" on <$q>")
+                }
+            } else if val == WML_NS {
+                errs.push("WordprocessingML namespace aliased to prefix '$prefix' on <$q> is unsupported (only prefix 'w' is supported)")
+            }
+        }
+    }
+}
+
+/// Validate that every whitespace-separated prefix listed in `mc:Ignorable` on root
+/// `<w:document>` has a matching `xmlns:<prefix>` declaration on that element.
+fn check_mc_ignorable(tok: xml.Token, buf: [u8], mut errs: Vec<str>) {
+    let .Some(ig_attr) = tok.attr_qualified(buf, "mc:Ignorable") else { return }
+    let ig_val = ig_attr.value(buf).trim()
+    if ig_val.is_empty() { return }
+    let declared: Set<str> = Set.new()
+    let attrs = tok.attrs(buf)
+    while true {
+        let .Some(a) = attrs.next(buf) else { break }
+        let aq = a.qualified(buf)
+        if aq.len() > 6 && bytes_eq(a.prefix(buf), "xmlns") {
+            let _ = declared.insert(slice_str(aq, 6, aq.len()))
+        }
+    }
+    let start: u64 = 0
+    for i in 0..=ig_val.len() {
+        if i == ig_val.len() || is_ascii_ws(ig_val.byte(i)) {
+            if i > start {
+                let pfx = ig_val[start..i].clone()
+                if !declared.contains(pfx) {
+                    errs.push("mc:Ignorable prefix '$pfx' is not declared with xmlns:$pfx on <w:document>")
+                }
+            }
+            start = i + 1
+        }
+    }
+}
+
+/// Return the token's qualified name as an owned string.
+fn qname_str(tok: xml.Token, buf: [u8]) -> str {
+    slice_str(buf, tok.name_start, tok.name_end)
+}
+
+/// Check whether `tok` has the exact qualified name `want`.
+fn is_qname(tok: xml.Token, buf: [u8], want: str) -> bool {
+    bytes_eq(tok.qualified(buf), want)
+}
+
+/// Return the decoded value of a qualified attribute (e.g. `"w:id"`), if present.
+fn attr_q(tok: xml.Token, buf: [u8], qualified: str) -> Option<str> {
+    if tok.attr_qualified(buf, qualified) is .Some(a) {
+        .Some(a.value(buf))
+    } else {
+        .None
+    }
+}
+
+/// Check if an element name acts as a container where nested `<w:p>` must be ignored.
+fn is_nested_p_container(q: str) -> bool {
+    q == "w:drawing" ||
+    q == "w:pict" ||
+    q == "mc:AlternateContent" ||
+    q == "w:txbxContent" ||
+    q == "v:textbox"
+}
+
+/// Check if an element name is a revision wrapper.
+fn revision_kind(q: str) -> Option<str> {
+    if q == "w:ins" { return .Some("ins") }
+    if q == "w:del" { return .Some("del") }
+    if q == "w:moveFrom" { return .Some("moveFrom") }
+    if q == "w:moveTo" { return .Some("moveTo") }
+    .None
+}
+
+/// Check if an element name is a drawing/math/alternate-content barrier.
+fn is_drawing_barrier(q: str) -> bool {
+    q == "w:drawing" || q == "w:pict" || q == "mc:AlternateContent"
+}
+
+fn is_math_barrier(q: str) -> bool {
+    q == "m:oMath" || q == "m:oMathPara"
+}
+
+/// Check if an element name is an opaque barrier where nested `<w:t>` must NOT be emitted
+/// into `docx_read` output (drawings, math, deletions, moveFrom, sdtPr).
+fn is_opaque_barrier(q: str) -> bool {
+    q == "w:del" || q == "w:moveFrom" || q == "w:sdtPr" || is_drawing_barrier(q) || is_math_barrier(q)
+}
+
+/// Check if an element name prevents runs inside it from being editable `PlainRun`s.
+fn is_edit_barrier(q: str) -> bool {
+    revision_kind(q).is_some() ||
+    is_drawing_barrier(q) ||
+    is_math_barrier(q) ||
+    q == "w:hyperlink" ||
+    q == "w:sdt" ||
+    q == "w:customXml"
+}
+
+/// Return a compact placeholder marker for non-plain inline run children, if any.
+fn inline_run_marker(tok: xml.Token, buf: [u8], q: str) -> Option<str> {
+    if q == "w:tab" { return .Some("⟦TAB⟧") }
+    if q == "w:br" || q == "w:cr" { return .Some("⟦BR⟧") }
+    if q == "w:noBreakHyphen" { return .Some("⟦NBH⟧") }
+    if q == "w:softHyphen" { return .Some("⟦SHY⟧") }
+    if q == "w:sym" { return .Some("⟦SYM⟧") }
+    if q == "w:footnoteReference" {
+        let fid = attr_q(tok, buf, "w:id") ?? ""
+        return .Some("⟦FN:$fid⟧")
+    }
+    if q == "w:endnoteReference" {
+        let eid = attr_q(tok, buf, "w:id") ?? ""
+        return .Some("⟦EN:$eid⟧")
+    }
+    if q == "w:commentReference" {
+        let cid = attr_q(tok, buf, "w:id") ?? ""
+        return .Some("⟦COMMENT_REF:$cid⟧")
+    }
+    .None
+}
+
+/// Classify a `ZOTERO_*` bookmark name into a short placeholder kind.
+fn classify_zotero_bookmark(name: str) -> str {
+    if name.starts_with("ZOTERO_BREF") { return "ZOTERO_BREF" }
+    if name.starts_with("ZOTERO_BIBL") { return "ZOTERO_BIBL" }
+    if name.starts_with("ZOTERO_ITEM") { return "ZOTERO_ITEM" }
+    "ZOTERO_BREF"
+}
+
+/// Flush any buffered `active_run.display` text into `cur_p.parts` before emitting an inline barrier.
+fn flush_active_run_display(
+    mut active_run: ActiveRun,
+    mut cur_p: ParsedParagraph,
+    mut pending_runs: Vec<PlainRun>,
+) {
+    if active_run.active && active_run.display.len() > 0 {
+        let buf = std.mem.replace(mut active_run.display, std.bytes.Bytes.new())
+        cur_p.flush_segment(mut pending_runs)
+        cur_p.parts.push(bytes_to_str(buf))
+    }
+}
+
+/// Classify a field instruction into a compact placeholder label.
+pub fn short_field_label(instr: str) -> str {
+    let trimmed = instr.trim()
+    if trimmed.is_empty() { return "UNKNOWN" }
+    if trimmed.contains("ZOTERO_ITEM") { return "ZOTERO_ITEM" }
+    if trimmed.contains("ZOTERO_BIBL") { return "ZOTERO_BIBL" }
+    let out = std.bytes.Bytes.new()
+    let n = trimmed.len()
+    let limit = if n < 24 { n } else { 24 }
+    for i in 0..limit {
+        let b = trimmed.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            break
+        }
+        out.push_byte(b)
+    }
+    let s = out.to_str() catch { std.Malformed { .. } => "UNKNOWN" }
+    if s.is_empty() { "UNKNOWN" } else { s }
+}
+
+/// Check if a field instruction belongs to Zotero and return its short kind.
+fn classify_zotero(instr: str) -> Option<str> {
+    if instr.contains("ZOTERO_ITEM") { return .Some("ZOTERO_ITEM") }
+    if instr.contains("ZOTERO_BIBL") { return .Some("ZOTERO_BIBL") }
+    .None
+}
+
+/// Extract a bookmark name from a `REF <bookmark> ...` instruction.
+/// Uses only byte-level ASCII checks before slicing, so multibyte UTF-8 never traps.
+pub fn extract_ref_target(instr: str) -> Option<str> {
+    let trimmed = instr.trim()
+    if trimmed.len() < 4 { return .None }
+    let b0 = trimmed.byte(0)
+    let b1 = trimmed.byte(1)
+    let b2 = trimmed.byte(2)
+    let b3 = trimmed.byte(3)
+    let r_ok = b0 == 'R' || b0 == 'r'
+    let e_ok = b1 == 'E' || b1 == 'e'
+    let f_ok = b2 == 'F' || b2 == 'f'
+    if !(r_ok && e_ok && f_ok && is_ascii_ws(b3)) {
+        return .None
+    }
+    // Bytes 0..=3 are ASCII, so byte offset 4 is always a UTF-8 character boundary.
+    let rest = trimmed[4..trimmed.len()].trim()
+    if rest.is_empty() { return .None }
+    // Handle quoted bookmark name or plain token.
+    if rest.byte(0) == '"' {
+        let out = std.bytes.Bytes.new()
+        let i: u64 = 1
+        while i < rest.len() {
+            let b = rest.byte(i)
+            if b == '"' { break }
+            out.push_byte(b)
+            i += 1
+        }
+        let s = bytes_to_str(out)
+        return if s.is_empty() { .None } else { .Some(s) }
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == '\\' {
+            break
+        }
+        out.push_byte(b)
+    }
+    let s = bytes_to_str(out)
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+/// Parse a numeric heading level `1..=9` from the trimmed tail after a heading prefix.
+fn parse_heading_num(tail_raw: str) -> u64 {
+    let tail = tail_raw.trim()
+    if tail.is_empty() { return 0 }
+    let lvl = std.num.parse_u64(tail) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+    if lvl >= 1 && lvl <= 9 { lvl } else { 0 }
+}
+
+/// Detect heading level from a Word paragraph style ID or localized name
+/// (English and German Word variants: `HeadingN`, `heading N`, `berschriftN`,
+/// `ÜberschriftN`, `UeberschriftN`, `Title`, `Titel`, `Subtitle`, `Untertitel`).
+fn heading_level(style: str) -> u64 {
+    if style.is_empty() { return 0 }
+    if style == "Title" || style == "Titel" { return 1 }
+    if style == "Subtitle" || style == "Untertitel" { return 2 }
+    if style.starts_with("Heading") && style.len() > 7 {
+        let lvl = parse_heading_num(style[7..style.len()])
+        if lvl > 0 { return lvl }
+    }
+    if style.starts_with("heading ") && style.len() > 8 {
+        let lvl = parse_heading_num(style[8..style.len()])
+        if lvl > 0 { return lvl }
+    }
+    if style.starts_with("berschrift") && style.len() > 10 {
+        let lvl = parse_heading_num(style[10..style.len()])
+        if lvl > 0 { return lvl }
+    }
+    if style.starts_with("Überschrift") && style.len() > 12 {
+        let lvl = parse_heading_num(style[12..style.len()])
+        if lvl > 0 { return lvl }
+    }
+    if style.starts_with("Ueberschrift") && style.len() > 12 {
+        let lvl = parse_heading_num(style[12..style.len()])
+        if lvl > 0 { return lvl }
+    }
+    0
+}
+
+/// Style metadata extracted from `word/styles.xml` for heading level resolution.
+struct StyleDef {
+    id: str
+    name: str
+    based_on: str
+    outline_lvl: Option<u64>
+}
+
+/// Parse `word/styles.xml` paragraph style definitions (ignoring malformed/empty input).
+fn parse_styles(styles_bytes: [u8]) -> Vec<StyleDef> {
+    let out: Vec<StyleDef> = []
+    if styles_bytes.len() == 0 { return out }
+    let scanner = xml.Scanner.new()
+    scanner.push(styles_bytes)
+    scanner.finish()
+
+    let in_style: bool = false
+    let style_depth: u64 = 0
+    let in_style_ppr: bool = false
+    let style_ppr_depth: u64 = 0
+    let cur = StyleDef { id: "", name: "", based_on: "", outline_lvl: .None }
+
+    while true {
+        let step_res: Result<xml.Step, xml.Error> = try { scanner.next()? }
+        let step = match step_res {
+            .Ok(s) => s,
+            .Err(_) => break,
+        }
+        match step {
+            .Token { token } => match token.kind {
+                .StartTag | .EmptyTag => {
+                    let is_empty = token.kind is .EmptyTag
+                    let q = qname_str(token, styles_bytes)
+                    if !in_style && q == "w:style" && !is_empty {
+                        let sid = attr_q(token, styles_bytes, "w:styleId") ?? ""
+                        cur = StyleDef { id: sid, name: "", based_on: "", outline_lvl: .None }
+                        in_style = true
+                        style_depth = 1
+                        in_style_ppr = false
+                        style_ppr_depth = 0
+                    } else if in_style {
+                        if in_style_ppr {
+                            if style_ppr_depth == 1 && q == "w:outlineLvl" {
+                                if attr_q(token, styles_bytes, "w:val") is .Some(ov) {
+                                    cur.outline_lvl = parse_u64_strict(ov)
+                                }
+                            }
+                            if !is_empty {
+                                style_ppr_depth += 1
+                                style_depth += 1
+                            }
+                        } else if style_depth == 1 && q == "w:name" {
+                            if attr_q(token, styles_bytes, "w:val") is .Some(nv) {
+                                cur.name = nv
+                            }
+                            if !is_empty { style_depth += 1 }
+                        } else if style_depth == 1 && q == "w:basedOn" {
+                            if attr_q(token, styles_bytes, "w:val") is .Some(bv) {
+                                cur.based_on = bv
+                            }
+                            if !is_empty { style_depth += 1 }
+                        } else if style_depth == 1 && q == "w:pPr" {
+                            if !is_empty {
+                                in_style_ppr = true
+                                style_ppr_depth = 1
+                                style_depth += 1
+                            }
+                        } else if !is_empty {
+                            style_depth += 1
+                        }
+                    }
+                }
+                .EndTag => {
+                    if in_style {
+                        if in_style_ppr {
+                            if style_ppr_depth > 0 { style_ppr_depth -= 1 }
+                            if style_ppr_depth == 0 { in_style_ppr = false }
+                        }
+                        if style_depth > 0 { style_depth -= 1 }
+                        if style_depth == 0 {
+                            let finished = std.mem.replace(mut cur, StyleDef { id: "", name: "", based_on: "", outline_lvl: .None })
+                            out.push(finished)
+                            in_style = false
+                        }
+                    }
+                }
+                .Text | .Cdata | .Comment | .Pi | .Declaration => ()
+            }
+            .NeedMore | .Eof => break,
+        }
+    }
+    out
+}
+
+/// Resolve a paragraph's heading level from direct `w:outlineLvl`, style name/id,
+/// and `basedOn` chain in `word/styles.xml`.
+fn resolve_heading_level(p_style: str, p_outline_lvl: Option<u64>, styles: Vec<StyleDef>) -> u64 {
+    if p_outline_lvl is .Some(ol) {
+        return if ol <= 8 { ol + 1 } else { 0 }
+    }
+    if p_style.is_empty() { return 0 }
+    let direct = heading_level(p_style)
+    if direct > 0 { return direct }
+
+    let cur_id = p_style.clone()
+    let hops: u64 = 0
+    while hops < 16 && !cur_id.is_empty() {
+        let found_idx: Option<u64> = .None
+        for si in 0..styles.len() {
+            if styles[si].id == cur_id {
+                found_idx = .Some(si)
+                break
+            }
+        }
+        match found_idx {
+            .None => return heading_level(cur_id),
+            .Some(si) => {
+                let s = styles[si]
+                if s.outline_lvl is .Some(ol) {
+                    return if ol <= 8 { ol + 1 } else { 0 }
+                }
+                let by_name = heading_level(s.name)
+                if by_name > 0 { return by_name }
+                let by_id = heading_level(s.id)
+                if by_id > 0 { return by_id }
+                cur_id = s.based_on.clone()
+            }
+        }
+        hops += 1
+    }
+    0
+}
+
+/// Parse non-negative integer `w:id` values (accepting an optional leading `'+'`).
+fn parse_u64_strict(s: str) -> Option<u64> {
+    let trimmed = s.trim()
+    let unsigned = if trimmed.len() > 0 && trimmed.byte(0) == '+' {
+        trimmed[1..trimmed.len()].clone()
+    } else {
+        trimmed.clone()
+    }
+    if !is_decimal_digits(unsigned) { return .None }
+    let parsed: Option<u64> = try {
+        .Some(std.num.parse_u64(unsigned)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    parsed
+}
+
+/// Format an `xml.Error` into a human-readable diagnostic string.
+fn fmt_xml_err(err: xml.Error) -> str {
+    match err {
+        .Malformed { at, fault } => "Malformed XML at byte $at: $fault",
+        .Truncated { at } => "Truncated XML token at byte $at",
+        .TooLarge { at, cap } => "XML token at byte $at exceeds cap $cap",
+        .TooManyAttributes { at, cap } => "XML tag at byte $at exceeds attribute cap $cap",
+        .WrongState { at } => "XML scanner wrong state at byte $at",
+    }
+}
+
+/// Check if an element name is an XML end-pairing element whose `w:id` pairs with a start element.
+fn is_id_pairing_end(q: str) -> bool {
+    q == "w:bookmarkEnd" ||
+    q == "w:commentRangeEnd" ||
+    q == "w:commentReference" ||
+    q == "w:moveFromRangeEnd" ||
+    q == "w:moveToRangeEnd" ||
+    q == "w:permEnd" ||
+    q == "w:customXmlInsRangeEnd" ||
+    q == "w:customXmlDelRangeEnd" ||
+    q == "w:customXmlMoveFromRangeEnd" ||
+    q == "w:customXmlMoveToRangeEnd"
+}
+
+/// Classify a `w:id` attribute into its OOXML uniqueness namespace.
+/// Returns `.None` for range-end tags and footnote/endnote references that share IDs across classes.
+fn w_id_class(q: str) -> Option<str> {
+    if is_id_pairing_end(q) { return .None }
+    if q == "w:footnoteReference" || q == "w:endnoteReference" || q == "w:footnote" || q == "w:endnote" {
+        return .None
+    }
+    if q == "w:bookmarkStart" { return .Some("bookmark") }
+    if q == "w:commentRangeStart" { return .Some("comment") }
+    if q == "w:permStart" { return .Some("perm") }
+    if q == "w:moveFromRangeStart" { return .Some("moveFromRange") }
+    if q == "w:moveToRangeStart" { return .Some("moveToRange") }
+    if q == "w:customXmlInsRangeStart" ||
+       q == "w:customXmlDelRangeStart" ||
+       q == "w:customXmlMoveFromRangeStart" ||
+       q == "w:customXmlMoveToRangeStart" {
+        return .Some("customXmlRange")
+    }
+    .Some("rev")
+}
+
+/// Check if a vector of strings contains `needle`.
+fn vec_contains_str(xs: Vec<str>, needle: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle { return true }
+    }
+    false
+}
+
+/// Scan `xml_bytes` completely using `xml.Scanner` in a single buffer push so every
+/// `Token.start` / `Token.end` is an exact byte offset into `xml_bytes`.
+fn parse_document(xml_bytes: [u8]) -> ParsedDoc fails { OoxmlError } {
+    if xml_bytes.len() == 0 {
+        fail make_err("malformed_xml", "word/document.xml is empty")
+    }
+    let scanner = xml.Scanner.new()
+    scanner.push(xml_bytes)
+    scanner.finish()
+    let tokens: Vec<xml.Token> = []
+    while true {
+        let step = scanner.next() catch { e => fail make_err("malformed_xml", fmt_xml_err(e)) }
+        match step {
+            .Token { token } => tokens.push(token),
+            .NeedMore => fail make_err("malformed_xml", "Unexpected NeedMore after Scanner.finish()"),
+            .Eof => break,
+        }
+    }
+
+    let doc = ParsedDoc {
+        paragraphs: [],
+        bookmarks: [],
+        fields: [],
+        revisions: [],
+        max_w_id: 0,
+        has_w_id: false,
+        w_id_overflow: false,
+        ns_errors: [],
+        tag_errors: [],
+        field_errors: [],
+        id_errors: [],
+        bookmark_start_ids: [],
+        bookmark_end_ids: [],
+        comment_start_ids: [],
+        comment_end_ids: [],
+    }
+
+    let stack: Vec<str> = []
+    let seen_root: bool = false
+    let seen_w_ids: Set<str> = Set.new()
+    let body_depth: u64 = 0
+    let nested_p_ignore_depth: u64 = 0
+    let barrier_depth: u64 = 0
+    let opaque_depth: u64 = 0
+    let ins_depth: u64 = 0
+    let del_depth: u64 = 0
+    let ins_del_stack: Vec<u8> = []
+    let rev_scope_stack: Vec<RevScope> = []
+    let ctrl_pr_depth: u64 = 0
+    let mc_fallback_depth: u64 = 0
+    let proof_err_depth: u64 = 0
+    let fld_simple_depth: u64 = 0
+    let fld_simple_instr: str = ""
+    let fld_simple_start_p: u64 = 0
+
+    let in_top_p: bool = false
+    let cur_p = ParsedParagraph { paragraph_index: 0, style: "", outline_lvl: .None, parts: [], raw_text: "", segments: [] }
+    let pending_runs: Vec<PlainRun> = []
+    let cur_p_raw = std.bytes.Bytes.new()
+    let in_ppr: bool = false
+    let ppr_depth: u64 = 0
+    let p_direct_depth: u64 = 0 // 0 = direct child of top <w:p>
+
+    let active_run = ActiveRun.empty()
+    let wrap_stack: Vec<WrapEntry> = []
+    let zotero_bm_stack: Vec<ZoteroBookmarkState> = []
+    let field_stack: Vec<FieldState> = []
+    let in_instr_text: bool = false
+    let in_fld_display_t: bool = false
+    let in_any_t: bool = false
+    let cur_t_bytes = std.bytes.Bytes.new()
+    let cur_instr_bytes = std.bytes.Bytes.new()
+
+    // Helper closure-free inline state checks using explicit indices.
+    for ti in 0..tokens.len() {
+        let tok = tokens[ti]
+        match tok.kind {
+            .StartTag | .EmptyTag => {
+                let is_empty = tok.kind is .EmptyTag
+                let q = qname_str(tok, xml_bytes)
+                let parent = if stack.len() > 0 { stack[stack.len() - 1] } else { "" }
+
+                // Refuse OOXML Strict namespaces and WordprocessingML namespace aliases first.
+                check_namespace_decls(tok, xml_bytes, q, mut doc.ns_errors)?
+
+                if stack.len() == 0 {
+                    if seen_root {
+                        doc.tag_errors.push("Multiple root elements found (unexpected <$q>)")
+                    } else if q != "w:document" {
+                        doc.ns_errors.push("Root element <$q> is not <w:document>")
+                    } else {
+                        if (attr_q(tok, xml_bytes, "xmlns:w") ?? "") != WML_NS {
+                            doc.ns_errors.push("<w:document> is missing the xmlns:w=\"$WML_NS\" namespace binding")
+                        }
+                        check_mc_ignorable(tok, xml_bytes, mut doc.ns_errors)
+                    }
+                    seen_root = true
+                }
+
+                // Track global w:id values & class-scoped uniqueness (ignoring mc:Fallback duplicates).
+                // Decimal IDs are compared in canonical form so `"01"` and `"1"` collide.
+                if attr_q(tok, xml_bytes, "w:id") is .Some(id_str) {
+                    let id_norm = normalize_decimal_id(id_str)
+                    if is_decimal_digits(id_norm) {
+                        if parse_u64_strict(id_norm) is .Some(id_num) {
+                            if id_num > MAX_REVISION_ID {
+                                doc.w_id_overflow = true
+                            }
+                            if !doc.has_w_id || id_num > doc.max_w_id {
+                                doc.max_w_id = id_num
+                                doc.has_w_id = true
+                            }
+                        } else {
+                            doc.w_id_overflow = true
+                        }
+                    }
+                    if q == "w:bookmarkStart" {
+                        doc.bookmark_start_ids.push(id_norm.clone())
+                    } else if q == "w:bookmarkEnd" {
+                        doc.bookmark_end_ids.push(id_norm.clone())
+                    } else if q == "w:commentRangeStart" {
+                        doc.comment_start_ids.push(id_norm.clone())
+                    } else if q == "w:commentRangeEnd" {
+                        doc.comment_end_ids.push(id_norm.clone())
+                    }
+                    if w_id_class(q).is_some() && id_str.trim() == "-1" {
+                        doc.id_errors.push("Invalid w:id=\"-1\" on <$q> (Word rejects -1)")
+                    }
+                    if mc_fallback_depth == 0 {
+                        if w_id_class(q) is .Some(cls) {
+                            let inserted = seen_w_ids.insert("$cls:$id_norm")
+                            if !inserted {
+                                doc.id_errors.push("Duplicate w:id=\"$id_str\" on <$q>")
+                            }
+                        }
+                    }
+                }
+
+                if q == "mc:Fallback" && !is_empty {
+                    mc_fallback_depth += 1
+                }
+
+                // Bookmark tracking & Zotero bookmark span barrier.
+                if q == "w:bookmarkStart" {
+                    let b_id = attr_q(tok, xml_bytes, "w:id") ?? ""
+                    let b_name = attr_q(tok, xml_bytes, "w:name") ?? b_id.clone()
+                    let p_idx = if in_top_p { cur_p.paragraph_index } else { doc.paragraphs.len() }
+                    doc.bookmarks.push(BookmarkInfo { id: b_id.clone(), name: b_name.clone(), paragraph_index: p_idx })
+                    if b_name.starts_with("ZOTERO_") {
+                        let z_kind = classify_zotero_bookmark(b_name)
+                        if zotero_bm_stack.len() == 0 && in_top_p && fld_simple_depth == 0 && opaque_depth == 0 && field_stack.len() == 0 {
+                            flush_active_run_display(mut active_run, mut cur_p, mut pending_runs)
+                            cur_p.flush_segment(mut pending_runs)
+                            cur_p.parts.push("⟦FIELD:$z_kind⟧")
+                        }
+                        zotero_bm_stack.push(ZoteroBookmarkState {
+                            id: normalize_decimal_id(b_id),
+                            kind: z_kind,
+                            start_paragraph: p_idx,
+                        })
+                    } else if in_top_p && fld_simple_depth == 0 && barrier_depth == 0 && field_stack.len() == 0 && zotero_bm_stack.len() == 0 {
+                        flush_active_run_display(mut active_run, mut cur_p, mut pending_runs)
+                        cur_p.flush_segment(mut pending_runs)
+                        cur_p.parts.push("⟦BOOKMARK:$b_name⟧")
+                    }
+                } else if q == "w:bookmarkEnd" {
+                    let b_id = attr_q(tok, xml_bytes, "w:id") ?? ""
+                    let b_id_norm = normalize_decimal_id(b_id)
+                    let p_idx = if in_top_p { cur_p.paragraph_index } else { doc.paragraphs.len() }
+                    let matched_z: Option<u64> = .None
+                    let zi = zotero_bm_stack.len()
+                    while zi > 0 {
+                        zi -= 1
+                        if zotero_bm_stack[zi].id == b_id_norm {
+                            matched_z = .Some(zi)
+                            break
+                        }
+                    }
+                    match matched_z {
+                        .Some(idx) => {
+                            let rem_res: Result<ZoteroBookmarkState, std.NotFound> = try { zotero_bm_stack.remove(idx)? }
+                            if rem_res is .Ok(zs) {
+                                doc.fields.push(FieldRecord {
+                                    kind: zs.kind.clone(),
+                                    is_complex: false,
+                                    has_separate: true,
+                                    is_zotero: true,
+                                    zotero_kind: zs.kind,
+                                    instr: b_id.clone(),
+                                    display_text: "",
+                                    start_paragraph: zs.start_paragraph,
+                                    end_paragraph: p_idx,
+                                    ref_target: .None,
+                                })
+                            }
+                        }
+                        .None => {
+                            if in_top_p && fld_simple_depth == 0 && barrier_depth == 0 && field_stack.len() == 0 && zotero_bm_stack.len() == 0 {
+                                flush_active_run_display(mut active_run, mut cur_p, mut pending_runs)
+                                cur_p.flush_segment(mut pending_runs)
+                                cur_p.parts.push("⟦/BOOKMARK:$b_id⟧")
+                            }
+                        }
+                    }
+                }
+
+                // Comment range barriers.
+                if q == "w:commentRangeStart" {
+                    let c_id = attr_q(tok, xml_bytes, "w:id") ?? ""
+                    if in_top_p && fld_simple_depth == 0 && barrier_depth == 0 && field_stack.len() == 0 && zotero_bm_stack.len() == 0 {
+                        cur_p.flush_segment(mut pending_runs)
+                        cur_p.parts.push("⟦COMMENT:$c_id⟧")
+                    }
+                } else if q == "w:commentRangeEnd" {
+                    let c_id = attr_q(tok, xml_bytes, "w:id") ?? ""
+                    if in_top_p && fld_simple_depth == 0 && barrier_depth == 0 && field_stack.len() == 0 && zotero_bm_stack.len() == 0 {
+                        cur_p.flush_segment(mut pending_runs)
+                        cur_p.parts.push("⟦/COMMENT:$c_id⟧")
+                    }
+                }
+
+                // Scope revision nesting independently inside text boxes and exempt m:ctrlPr.
+                if (q == "w:txbxContent" || q == "v:textbox") && !is_empty {
+                    rev_scope_stack.push(RevScope {
+                        ins_depth: ins_depth,
+                        del_depth: del_depth,
+                        ins_del_stack: std.mem.replace(mut ins_del_stack, []),
+                    })
+                    ins_depth = 0
+                    del_depth = 0
+                }
+                if q == "m:ctrlPr" && !is_empty {
+                    ctrl_pr_depth += 1
+                }
+
+                // MS-OI29500: forbid same-type nesting (`w:ins` inside `w:ins`, `w:del` inside `w:del`)
+                // except inside `<m:ctrlPr>`, and forbid `<w:t>` / `<w:instrText>` directly inside `<w:del>`.
+                if q == "w:ins" {
+                    if ins_depth > 0 && ctrl_pr_depth == 0 {
+                        doc.tag_errors.push("Non-conformant nested <w:ins> inside <w:ins>")
+                    }
+                    if !is_empty {
+                        ins_depth += 1
+                        ins_del_stack.push(1)
+                    }
+                } else if q == "w:del" {
+                    if del_depth > 0 && ctrl_pr_depth == 0 {
+                        doc.tag_errors.push("Non-conformant nested <w:del> inside <w:del>")
+                    }
+                    if !is_empty {
+                        del_depth += 1
+                        ins_del_stack.push(2)
+                    }
+                } else if (q == "w:t" || q == "w:instrText") &&
+                          ins_del_stack.len() > 0 &&
+                          ins_del_stack[ins_del_stack.len() - 1] == 2 {
+                    doc.tag_errors.push("Non-conformant <$q> inside <w:del>; Word requires <w:delText>/<w:delInstrText>")
+                }
+
+                // Revision wrappers (`w:ins` / `w:moveTo` expose visible text wrapped in markers;
+                // `w:del` / `w:moveFrom` are opaque barriers).
+                if revision_kind(q) is .Some(rk) {
+                    let r_id = attr_q(tok, xml_bytes, "w:id") ?? ""
+                    let r_author = attr_q(tok, xml_bytes, "w:author") ?? ""
+                    let r_date = attr_q(tok, xml_bytes, "w:date") ?? ""
+                    let p_idx = if in_top_p { cur_p.paragraph_index } else { doc.paragraphs.len() }
+                    doc.revisions.push(RevisionInfo {
+                        kind: rk.clone(),
+                        id: r_id.clone(),
+                        author: r_author,
+                        date: r_date,
+                        paragraph_index: p_idx,
+                    })
+                    if in_top_p && !in_ppr && fld_simple_depth == 0 && opaque_depth == 0 && field_stack.len() == 0 && zotero_bm_stack.len() == 0 {
+                        flush_active_run_display(mut active_run, mut cur_p, mut pending_runs)
+                        cur_p.flush_segment(mut pending_runs)
+                        cur_p.parts.push("⟦REV:$rk:$r_id⟧")
+                        if !is_empty && (rk == "ins" || rk == "moveTo") {
+                            wrap_stack.push(WrapEntry { stack_depth: stack.len(), close_marker: "⟦/REV⟧" })
+                        }
+                    }
+                }
+
+                // Hyperlink and inline SDT wrappers: non-editable, but emit visible text.
+                if q == "w:hyperlink" {
+                    if in_top_p && !in_ppr && fld_simple_depth == 0 && opaque_depth == 0 && field_stack.len() == 0 && zotero_bm_stack.len() == 0 {
+                        flush_active_run_display(mut active_run, mut cur_p, mut pending_runs)
+                        cur_p.flush_segment(mut pending_runs)
+                        cur_p.parts.push("⟦LINK⟧")
+                        if !is_empty {
+                            wrap_stack.push(WrapEntry { stack_depth: stack.len(), close_marker: "⟦/LINK⟧" })
+                        }
+                    }
+                } else if q == "w:sdt" {
+                    if in_top_p && !in_ppr && fld_simple_depth == 0 && opaque_depth == 0 && field_stack.len() == 0 && zotero_bm_stack.len() == 0 {
+                        flush_active_run_display(mut active_run, mut cur_p, mut pending_runs)
+                        cur_p.flush_segment(mut pending_runs)
+                        cur_p.parts.push("⟦SDT⟧")
+                        if !is_empty {
+                            wrap_stack.push(WrapEntry { stack_depth: stack.len(), close_marker: "⟦/SDT⟧" })
+                        }
+                    }
+                } else if q == "w:customXml" {
+                    if in_top_p && !in_ppr && fld_simple_depth == 0 && opaque_depth == 0 && field_stack.len() == 0 && zotero_bm_stack.len() == 0 {
+                        flush_active_run_display(mut active_run, mut cur_p, mut pending_runs)
+                        cur_p.flush_segment(mut pending_runs)
+                        cur_p.parts.push("⟦CUSTOM_XML⟧")
+                    }
+                }
+
+                // Drawing / math barriers.
+                if is_drawing_barrier(q) {
+                    if in_top_p && fld_simple_depth == 0 && opaque_depth == 0 && field_stack.len() == 0 && zotero_bm_stack.len() == 0 {
+                        flush_active_run_display(mut active_run, mut cur_p, mut pending_runs)
+                        cur_p.flush_segment(mut pending_runs)
+                        cur_p.parts.push("⟦DRAWING⟧")
+                    }
+                } else if is_math_barrier(q) {
+                    if in_top_p && fld_simple_depth == 0 && opaque_depth == 0 && field_stack.len() == 0 && zotero_bm_stack.len() == 0 {
+                        flush_active_run_display(mut active_run, mut cur_p, mut pending_runs)
+                        cur_p.flush_segment(mut pending_runs)
+                        cur_p.parts.push("⟦MATH⟧")
+                    }
+                }
+
+                // Maintain symmetric edit/opaque barrier depths.
+                if !is_empty && is_edit_barrier(q) {
+                    barrier_depth += 1
+                }
+                if !is_empty && is_opaque_barrier(q) {
+                    opaque_depth += 1
+                }
+
+                // Benign proofErr tracking (never breaks segment!).
+                if q == "w:proofErr" {
+                    if !is_empty { proof_err_depth += 1 }
+                }
+
+                // Body & nested-p-ignore containers.
+                if q == "w:body" {
+                    if !is_empty { body_depth += 1 }
+                }
+                if is_nested_p_container(q) {
+                    if !is_empty { nested_p_ignore_depth += 1 }
+                }
+
+                // Entering a top-level `<w:p>` directly inside `<w:body>`.
+                if q == "w:p" && body_depth > 0 && parent == "w:body" && !in_top_p && nested_p_ignore_depth == 0 {
+                    let p_idx = doc.paragraphs.len()
+                    if is_empty {
+                        doc.paragraphs.push(ParsedParagraph {
+                            paragraph_index: p_idx,
+                            style: "",
+                            outline_lvl: .None,
+                            parts: [],
+                            raw_text: "",
+                            segments: [],
+                        })
+                    } else {
+                        in_top_p = true
+                        cur_p = ParsedParagraph {
+                            paragraph_index: p_idx,
+                            style: "",
+                            outline_lvl: .None,
+                            parts: [],
+                            raw_text: "",
+                            segments: [],
+                        }
+                        pending_runs = []
+                        cur_p_raw = std.bytes.Bytes.new()
+                        in_ppr = false
+                        ppr_depth = 0
+                        p_direct_depth = 0
+                        active_run = ActiveRun.empty()
+                        wrap_stack = []
+                        // If a complex field started in an earlier paragraph and is still open:
+                        if field_stack.len() > 0 {
+                            let part_idx = cur_p.parts.len()
+                            cur_p.parts.push("⟦FIELD:PENDING⟧")
+                            field_stack[0].slots.push(PartSlot { paragraph_index: p_idx, part_index: part_idx })
+                        } else if zotero_bm_stack.len() > 0 {
+                            cur_p.parts.push("⟦FIELD:${zotero_bm_stack[0].kind}⟧")
+                        }
+                    }
+                } else if in_top_p {
+                    // Inside a top-level `<w:p>`.
+                    if q == "w:pPr" && !in_ppr && p_direct_depth == 0 && !active_run.active {
+                        if !is_empty {
+                            in_ppr = true
+                            ppr_depth = 1
+                        }
+                    } else if in_ppr {
+                        // Only direct children of `<w:pPr>` (skip `<w:pPrChange><w:pPr><w:pStyle .../></w:pPr></w:pPrChange>`).
+                        if ppr_depth == 1 && q == "w:pStyle" {
+                            if attr_q(tok, xml_bytes, "w:val") is .Some(sv) {
+                                cur_p.style = sv
+                            }
+                        } else if ppr_depth == 1 && q == "w:outlineLvl" {
+                            if attr_q(tok, xml_bytes, "w:val") is .Some(ov) {
+                                cur_p.outline_lvl = parse_u64_strict(ov)
+                            }
+                        }
+                        if !is_empty { ppr_depth += 1 }
+                    } else if q == "w:fldSimple" {
+                        let instr = attr_q(tok, xml_bytes, "w:instr") ?? ""
+                        let short_lbl = short_field_label(instr)
+                        if fld_simple_depth == 0 && opaque_depth == 0 && field_stack.len() == 0 && zotero_bm_stack.len() == 0 {
+                            flush_active_run_display(mut active_run, mut cur_p, mut pending_runs)
+                            cur_p.flush_segment(mut pending_runs)
+                            cur_p.parts.push("⟦FIELD:$short_lbl⟧")
+                        }
+                        if is_empty {
+                            let z = classify_zotero(instr)
+                            doc.fields.push(FieldRecord {
+                                kind: short_lbl,
+                                is_complex: false,
+                                has_separate: true,
+                                is_zotero: z.is_some(),
+                                zotero_kind: z ?? "",
+                                instr: instr.clone(),
+                                display_text: "",
+                                start_paragraph: cur_p.paragraph_index,
+                                end_paragraph: cur_p.paragraph_index,
+                                ref_target: extract_ref_target(instr),
+                            })
+                        } else {
+                            fld_simple_depth += 1
+                            if fld_simple_depth == 1 {
+                                fld_simple_instr = instr
+                                fld_simple_start_p = cur_p.paragraph_index
+                            }
+                        }
+                    } else if q == "w:r" && p_direct_depth == 0 && fld_simple_depth == 0 && barrier_depth == 0 && field_stack.len() == 0 && zotero_bm_stack.len() == 0 && !active_run.active {
+                        if is_empty {
+                            cur_p.flush_segment(mut pending_runs)
+                        } else {
+                            active_run = ActiveRun {
+                                active: true,
+                                xml_start: tok.start,
+                                depth: 0,
+                                has_rpr: false,
+                                rpr_start: 0,
+                                rpr_end: 0,
+                                in_rpr: false,
+                                rpr_depth: 0,
+                                in_t: false,
+                                has_t: false,
+                                invalid: has_xmlns_decl(tok, xml_bytes),
+                                text: std.bytes.Bytes.new(),
+                                display: std.bytes.Bytes.new(),
+                            }
+                        }
+                    } else if active_run.active {
+                        if !is_empty {
+                            active_run.depth += 1
+                        }
+                        if active_run.in_rpr {
+                            // Existing tracked formatting history (`w:rPrChange`, or any other
+                            // ID-bearing revision marker inside `w:rPr`) makes the run a protected
+                            // barrier: still readable via `display`, never split or regenerated.
+                            if q == "w:rPrChange" || tok.attr_qualified(xml_bytes, "w:id").is_some() {
+                                active_run.invalid = true
+                            }
+                            if !is_empty { active_run.rpr_depth += 1 }
+                        } else if q == "w:rPr" && active_run.depth <= 1 && !active_run.in_t {
+                            if !active_run.has_rpr {
+                                active_run.has_rpr = true
+                                active_run.rpr_start = tok.start
+                                if is_empty {
+                                    active_run.rpr_end = tok.end
+                                }
+                            }
+                            if !is_empty {
+                                active_run.in_rpr = true
+                                active_run.rpr_depth = 1
+                            }
+                        } else if q == "w:t" && active_run.depth <= 1 && !active_run.in_t && opaque_depth == 0 {
+                            active_run.has_t = true
+                            if !is_empty {
+                                active_run.in_t = true
+                                cur_t_bytes.clear()
+                            }
+                        } else if q == "w:lastRenderedPageBreak" {
+                            // Word inserts <w:lastRenderedPageBreak/> inside <w:r> for pagination cache;
+                            // treat it as completely transparent so surrounding text stays readable and editable.
+                        } else {
+                            // Non-plain element inside `<w:r>` (e.g. w:tab, w:br, w:fldChar, w:instrText, w:drawing, ...).
+                            active_run.invalid = true
+                            if inline_run_marker(tok, xml_bytes, q) is .Some(mk) {
+                                if fld_simple_depth == 0 && opaque_depth == 0 && field_stack.len() == 0 && zotero_bm_stack.len() == 0 {
+                                    active_run.display.push_str(mk)
+                                }
+                            }
+                            if q == "w:t" && !is_empty && !in_any_t {
+                                in_any_t = true
+                                cur_t_bytes.clear()
+                            }
+                        }
+                    } else {
+                        // Other direct child element inside top-level `<w:p>` (not proofErr, not bookmark/comment/rev/fldSimple/r/pPr).
+                        if q != "w:proofErr" &&
+                           q != "w:bookmarkStart" && q != "w:bookmarkEnd" &&
+                           q != "w:commentRangeStart" && q != "w:commentRangeEnd" &&
+                           q != "w:ins" && q != "w:del" && q != "w:moveFrom" && q != "w:moveTo" &&
+                           q != "w:drawing" && q != "w:pict" && q != "mc:AlternateContent" &&
+                           q != "m:oMath" && q != "m:oMathPara" &&
+                           q != "w:hyperlink" && q != "w:sdt" && q != "w:customXml" &&
+                           p_direct_depth == 0 {
+                            cur_p.flush_segment(mut pending_runs)
+                        }
+                        if wrap_stack.len() > 0 && fld_simple_depth == 0 && opaque_depth == 0 && field_stack.len() == 0 && zotero_bm_stack.len() == 0 {
+                            if inline_run_marker(tok, xml_bytes, q) is .Some(mk) {
+                                cur_p.parts.push(mk)
+                            }
+                        }
+                        if q == "w:t" && !is_empty {
+                            in_any_t = true
+                            cur_t_bytes.clear()
+                        }
+                    }
+
+                    // Advance direct-child nesting depth if non-empty element and not handled by in_ppr or active_run.
+                    if !is_empty && !in_ppr && !active_run.active {
+                        p_direct_depth += 1
+                    }
+                }
+
+                // Complex field tokens (`w:fldChar`, `w:instrText`, display `w:t`).
+                if q == "w:fldChar" {
+                    let ftype = attr_q(tok, xml_bytes, "w:fldCharType") ?? ""
+                    let p_idx = if in_top_p { cur_p.paragraph_index } else { doc.paragraphs.len() }
+                    if ftype == "begin" {
+                        let fs = FieldState {
+                            phase: 0,
+                            has_separate: false,
+                            instr: "",
+                            display: "",
+                            start_paragraph: p_idx,
+                            slots: [],
+                        }
+                        if field_stack.len() == 0 && in_top_p && fld_simple_depth == 0 && opaque_depth == 0 && zotero_bm_stack.len() == 0 {
+                            flush_active_run_display(mut active_run, mut cur_p, mut pending_runs)
+                            cur_p.flush_segment(mut pending_runs)
+                            let part_idx = cur_p.parts.len()
+                            cur_p.parts.push("⟦FIELD:PENDING⟧")
+                            fs.slots.push(PartSlot { paragraph_index: p_idx, part_index: part_idx })
+                        }
+                        field_stack.push(fs)
+                    } else if ftype == "separate" {
+                        if field_stack.len() == 0 {
+                            doc.field_errors.push("Unexpected w:fldChar separate without matching begin")
+                        } else {
+                            let top_idx = field_stack.len() - 1
+                            if field_stack[top_idx].has_separate {
+                                doc.field_errors.push("Duplicate w:fldChar separate in complex field starting at paragraph ${field_stack[top_idx].start_paragraph}")
+                            }
+                            field_stack[top_idx].has_separate = true
+                            field_stack[top_idx].phase = 1
+                        }
+                    } else if ftype == "end" {
+                        if field_stack.len() == 0 {
+                            doc.field_errors.push("Unexpected w:fldChar end without matching begin")
+                        } else {
+                            let pop_res: Result<FieldState, NotFound> = try { field_stack.pop()? }
+                            let finished = match pop_res {
+                                .Ok(fs) => fs,
+                                .Err(NotFound { .. }) => break,
+                            }
+                            let short_lbl = short_field_label(finished.instr)
+                            let placeholder = "⟦FIELD:$short_lbl⟧"
+                            // Backpatch placeholder slots across start and continuation paragraphs.
+                            for si in 0..finished.slots.len() {
+                                let sl = finished.slots[si]
+                                if sl.paragraph_index == cur_p.paragraph_index && in_top_p {
+                                    if sl.part_index < cur_p.parts.len() {
+                                        cur_p.parts[sl.part_index] = placeholder.clone()
+                                    }
+                                } else if sl.paragraph_index < doc.paragraphs.len() {
+                                    if sl.part_index < doc.paragraphs[sl.paragraph_index].parts.len() {
+                                        doc.paragraphs[sl.paragraph_index].parts[sl.part_index] = placeholder.clone()
+                                    }
+                                }
+                            }
+                            let z = classify_zotero(finished.instr)
+                            doc.fields.push(FieldRecord {
+                                kind: short_lbl,
+                                is_complex: true,
+                                has_separate: finished.has_separate,
+                                is_zotero: z.is_some(),
+                                zotero_kind: z ?? "",
+                                instr: finished.instr,
+                                display_text: finished.display,
+                                start_paragraph: finished.start_paragraph,
+                                end_paragraph: p_idx,
+                                ref_target: extract_ref_target(finished.instr),
+                            })
+                        }
+                    } else {
+                        doc.field_errors.push("Invalid or missing w:fldCharType=\"$ftype\"")
+                    }
+                } else if (q == "w:instrText" || q == "w:delInstrText") && !is_empty {
+                    if field_stack.len() > 0 {
+                        in_instr_text = true
+                        cur_instr_bytes.clear()
+                    }
+                } else if q == "w:t" && !is_empty && field_stack.len() > 0 {
+                    let top_idx = field_stack.len() - 1
+                    if field_stack[top_idx].phase == 1 {
+                        in_fld_display_t = true
+                        if !active_run.in_t && !in_any_t {
+                            in_any_t = true
+                            cur_t_bytes.clear()
+                        }
+                    }
+                }
+
+                // Track raw `<w:t>` inside top-level paragraph even when inside barriers (for barrier-crossing detection).
+                if in_top_p && q == "w:t" && !is_empty && !active_run.in_t && !in_any_t {
+                    in_any_t = true
+                    cur_t_bytes.clear()
+                }
+
+                if !is_empty {
+                    stack.push(q)
+                }
+            }
+            .EndTag => {
+                let q = qname_str(tok, xml_bytes)
+                if stack.len() == 0 {
+                    doc.tag_errors.push("Unexpected closing tag </$q>")
+                } else {
+                    let top = stack[stack.len() - 1]
+                    if top != q {
+                        doc.tag_errors.push("Mismatched closing tag </$q>, expected </$top>")
+                    }
+                    let popped_res: Result<str, NotFound> = try { stack.pop()? }
+                    if popped_res is .Err(NotFound { .. }) {
+                        doc.tag_errors.push("Unexpected closing tag </$q>")
+                    }
+                }
+
+                // Finish `<w:instrText>` / `<w:delInstrText>`
+                if (q == "w:instrText" || q == "w:delInstrText") && in_instr_text {
+                    in_instr_text = false
+                    let chunk = bytes_to_str(cur_instr_bytes)
+                    if field_stack.len() > 0 {
+                        let top_idx = field_stack.len() - 1
+                        if field_stack[top_idx].phase == 0 {
+                            field_stack[top_idx].instr.push(chunk)
+                        }
+                    }
+                    cur_instr_bytes.clear()
+                }
+
+                // Finish `<w:t>`
+                if q == "w:t" {
+                    if active_run.active && active_run.in_t {
+                        let decoded = bytes_to_str(cur_t_bytes)
+                        active_run.text.push_str(decoded)
+                        if fld_simple_depth == 0 && opaque_depth == 0 && field_stack.len() == 0 && zotero_bm_stack.len() == 0 {
+                            active_run.display.push_str(decoded)
+                        }
+                        if in_top_p {
+                            cur_p_raw.push_str(decoded)
+                        }
+                        if in_fld_display_t && field_stack.len() > 0 {
+                            let top_idx = field_stack.len() - 1
+                            field_stack[top_idx].display.push(decoded)
+                            in_fld_display_t = false
+                        }
+                        cur_t_bytes.clear()
+                        active_run.in_t = false
+                    } else if in_any_t {
+                        let decoded = bytes_to_str(cur_t_bytes)
+                        if in_top_p {
+                            cur_p_raw.push_str(decoded)
+                            if wrap_stack.len() > 0 && fld_simple_depth == 0 && opaque_depth == 0 && field_stack.len() == 0 && zotero_bm_stack.len() == 0 {
+                                cur_p.parts.push(decoded.clone())
+                            }
+                        }
+                        if in_fld_display_t && field_stack.len() > 0 {
+                            let top_idx = field_stack.len() - 1
+                            field_stack[top_idx].display.push(decoded)
+                            in_fld_display_t = false
+                        }
+                        cur_t_bytes.clear()
+                        in_any_t = false
+                    } else if in_fld_display_t {
+                        in_fld_display_t = false
+                    }
+                }
+
+                // Handle closing elements inside top-level `<w:p>`
+                if in_top_p {
+                    if q == "w:p" && p_direct_depth == 0 && !active_run.active {
+                        // Closing our top-level `<w:p>`!
+                        cur_p.flush_segment(mut pending_runs)
+                        cur_p.raw_text = bytes_to_str(cur_p_raw)
+                        doc.paragraphs.push(std.mem.replace(mut cur_p, ParsedParagraph {
+                            paragraph_index: 0,
+                            style: "",
+                            outline_lvl: .None,
+                            parts: [],
+                            raw_text: "",
+                            segments: [],
+                        }))
+                        in_top_p = false
+                    } else if in_ppr {
+                        if ppr_depth > 0 { ppr_depth -= 1 }
+                        if ppr_depth == 0 { in_ppr = false }
+                    } else if active_run.active {
+                        if active_run.depth > 0 {
+                            active_run.depth -= 1
+                            if active_run.in_rpr {
+                                if active_run.rpr_depth > 0 { active_run.rpr_depth -= 1 }
+                                if active_run.rpr_depth == 0 {
+                                    active_run.in_rpr = false
+                                    active_run.rpr_end = tok.end
+                                }
+                            }
+                        } else if q == "w:r" {
+                            // End of our direct-child candidate `<w:r>`!
+                            let finished = std.mem.replace(mut active_run, ActiveRun.empty())
+                            if finished.has_t && !finished.invalid && fld_simple_depth == 0 && barrier_depth == 0 && field_stack.len() == 0 && zotero_bm_stack.len() == 0 {
+                                let run_text = bytes_to_str(finished.text)
+                                cur_p.parts.push(run_text.clone())
+                                pending_runs.push(PlainRun {
+                                    xml_start: finished.xml_start,
+                                    xml_end: tok.end,
+                                    has_rpr: finished.has_rpr,
+                                    rpr_start: finished.rpr_start,
+                                    rpr_end: finished.rpr_end,
+                                    text: run_text,
+                                })
+                            } else {
+                                // Run contained a barrier or non-plain inline element (e.g. w:tab, w:br, w:fn, ...).
+                                // Still emit any visible text/markers collected in `display`, while keeping non-editable.
+                                cur_p.flush_segment(mut pending_runs)
+                                if finished.display.len() > 0 && fld_simple_depth == 0 && opaque_depth == 0 && field_stack.len() == 0 && zotero_bm_stack.len() == 0 {
+                                    cur_p.parts.push(bytes_to_str(finished.display))
+                                }
+                            }
+                        }
+                    } else {
+                        if p_direct_depth > 0 { p_direct_depth -= 1 }
+                    }
+                }
+
+                // Close inline readable wrapper markers (`⟦/REV⟧`, `⟦/LINK⟧`, `⟦/SDT⟧`).
+                if wrap_stack.len() > 0 && wrap_stack[wrap_stack.len() - 1].stack_depth == stack.len() {
+                    let pop_wrap: Result<WrapEntry, NotFound> = try { wrap_stack.pop()? }
+                    if pop_wrap is .Ok(we) {
+                        if in_top_p && fld_simple_depth == 0 && opaque_depth == 0 && field_stack.len() == 0 && zotero_bm_stack.len() == 0 {
+                            cur_p.parts.push(we.close_marker)
+                        }
+                    }
+                }
+
+                if q == "w:fldSimple" && fld_simple_depth > 0 {
+                    fld_simple_depth -= 1
+                    if fld_simple_depth == 0 {
+                        let instr = std.mem.replace(mut fld_simple_instr, "")
+                        let short_lbl = short_field_label(instr)
+                        let z = classify_zotero(instr)
+                        let end_p = if in_top_p { cur_p.paragraph_index } else { doc.paragraphs.len() }
+                        doc.fields.push(FieldRecord {
+                            kind: short_lbl,
+                            is_complex: false,
+                            has_separate: true,
+                            is_zotero: z.is_some(),
+                            zotero_kind: z ?? "",
+                            instr: instr.clone(),
+                            display_text: "",
+                            start_paragraph: fld_simple_start_p,
+                            end_paragraph: end_p,
+                            ref_target: extract_ref_target(instr),
+                        })
+                    }
+                }
+
+                if is_edit_barrier(q) && barrier_depth > 0 {
+                    barrier_depth -= 1
+                }
+                if q == "w:ins" && ins_depth > 0 {
+                    ins_depth -= 1
+                    if ins_del_stack.len() > 0 && ins_del_stack[ins_del_stack.len() - 1] == 1 {
+                        let _ = try { ins_del_stack.pop()? }
+                    }
+                } else if q == "w:del" && del_depth > 0 {
+                    del_depth -= 1
+                    if ins_del_stack.len() > 0 && ins_del_stack[ins_del_stack.len() - 1] == 2 {
+                        let _ = try { ins_del_stack.pop()? }
+                    }
+                }
+                if (q == "w:txbxContent" || q == "v:textbox") && rev_scope_stack.len() > 0 {
+                    let popped_scope: Result<RevScope, NotFound> = try { rev_scope_stack.pop()? }
+                    if popped_scope is .Ok(prev) {
+                        ins_depth = prev.ins_depth
+                        del_depth = prev.del_depth
+                        ins_del_stack = prev.ins_del_stack
+                    }
+                }
+                if q == "m:ctrlPr" && ctrl_pr_depth > 0 {
+                    ctrl_pr_depth -= 1
+                }
+                if is_opaque_barrier(q) && opaque_depth > 0 {
+                    opaque_depth -= 1
+                }
+                if q == "mc:Fallback" && mc_fallback_depth > 0 {
+                    mc_fallback_depth -= 1
+                }
+                if q == "w:proofErr" && proof_err_depth > 0 {
+                    proof_err_depth -= 1
+                }
+                if q == "w:body" && body_depth > 0 {
+                    body_depth -= 1
+                }
+                if is_nested_p_container(q) && nested_p_ignore_depth > 0 {
+                    nested_p_ignore_depth -= 1
+                }
+            }
+            .Text => {
+                // Character data: decode entities exactly once, here.
+                let raw = tok.content(xml_bytes)
+                if in_instr_text {
+                    xml.decode_into(raw, mut cur_instr_bytes)
+                }
+                if (active_run.active && active_run.in_t) || in_any_t {
+                    xml.decode_into(raw, mut cur_t_bytes)
+                }
+            }
+            .Cdata => {
+                // CDATA payload is literal text: `&amp;` inside CDATA stays `&amp;`.
+                let raw = tok.content(xml_bytes)
+                if in_instr_text {
+                    cur_instr_bytes.push_bytes(raw)
+                }
+                if (active_run.active && active_run.in_t) || in_any_t {
+                    cur_t_bytes.push_bytes(raw)
+                }
+            }
+            .Comment | .Pi | .Declaration => ()
+        }
+    }
+
+    if !seen_root {
+        doc.tag_errors.push("No root element found in XML")
+    }
+    if stack.len() > 0 {
+        for si in 0..stack.len() {
+            doc.tag_errors.push("Unclosed element <${stack[si]}>")
+        }
+    }
+    if field_stack.len() > 0 {
+        for fi in 0..field_stack.len() {
+            let fs = field_stack[fi]
+            doc.field_errors.push("Unclosed complex field (w:fldChar begin without end) starting at paragraph ${fs.start_paragraph}")
+        }
+    }
+
+    doc
+}
+
+/// Produce a compact structural outline of `word/document.xml`, optionally resolving
+/// heading levels via `word/styles.xml` (`basedOn` + `w:outlineLvl` + localized names).
+pub fn outline_with_styles(xml_bytes: [u8], styles_bytes: [u8]) -> OutlineReport fails { OoxmlError } {
+    let doc = parse_document(xml_bytes)?
+    let styles = parse_styles(styles_bytes)
+    let headings: Vec<HeadingInfo> = []
+    for i in 0..doc.paragraphs.len() {
+        let p = doc.paragraphs[i]
+        let lvl = resolve_heading_level(p.style, p.outline_lvl, styles)
+        if lvl > 0 {
+            headings.push(HeadingInfo {
+                paragraph_index: p.paragraph_index,
+                style: p.style.clone(),
+                level: lvl,
+                text: p.projected_text(),
+            })
+        }
+    }
+    let zotero_fields: Vec<ZoteroFieldInfo> = []
+    for i in 0..doc.fields.len() {
+        let f = doc.fields[i]
+        if f.is_zotero {
+            zotero_fields.push(ZoteroFieldInfo {
+                kind: f.zotero_kind.clone(),
+                start_paragraph: f.start_paragraph,
+                end_paragraph: f.end_paragraph,
+                display_text: f.display_text.clone(),
+                has_separate: f.has_separate,
+            })
+        }
+    }
+    OutlineReport {
+        paragraph_count: doc.paragraphs.len(),
+        headings,
+        bookmarks: doc.bookmarks,
+        zotero_fields,
+        existing_revisions: doc.revisions,
+    }
+}
+
+/// Produce a compact structural outline of `word/document.xml`.
+pub fn outline(xml_bytes: [u8]) -> OutlineReport fails { OoxmlError } {
+    outline_with_styles(xml_bytes, [])?
+}
+
+/// Read an inclusive range `[start_p, end_p]` of top-level body paragraphs with barrier placeholders.
+pub fn read_paragraphs(xml_bytes: [u8], start_p: u64, end_p: u64) -> ReadResult fails { OoxmlError } {
+    let doc = parse_document(xml_bytes)?
+    let total = doc.paragraphs.len()
+    if total == 0 {
+        return ReadResult { total_paragraphs: 0, start_p: 0, end_p: 0, paragraphs: [] }
+    }
+    if start_p >= total {
+        fail make_err("invalid_range", "start_p $start_p is out of range (document has $total paragraphs)")
+    }
+    let clamped_end = if end_p >= total { total - 1 } else { end_p }
+    if clamped_end < start_p {
+        fail make_err("invalid_range", "end_p $end_p must be >= start_p $start_p")
+    }
+    let out: Vec<ParagraphView> = []
+    for i in start_p..=clamped_end {
+        let p = doc.paragraphs[i]
+        out.push(ParagraphView {
+            paragraph_index: p.paragraph_index,
+            style: p.style.clone(),
+            text: p.projected_text(),
+        })
+    }
+    ReadResult {
+        total_paragraphs: total,
+        start_p,
+        end_p: clamped_end,
+        paragraphs: out,
+    }
+}
+
+/// Return true for XML 1.0 disallowed code points plus CR/LF/TAB.
+fn is_disallowed_xml_char(cp: u32) -> bool {
+    cp <= 0x0008 ||
+    cp == 0x000B ||
+    cp == 0x000C ||
+    (cp >= 0x000E && cp <= 0x001F) ||
+    cp == 0xFFFE ||
+    cp == 0xFFFF
+}
+
+/// Check for forbidden control characters (`U+0000..U+0008`, `\t`, `\n`, `U+000B`, `U+000C`,
+/// `\r`, `U+000E..U+001F`, `U+FFFE`, `U+FFFF`) in edit text.
+fn has_forbidden_edit_char(s: str) -> bool {
+    for cp in s.chars() {
+        if is_disallowed_xml_char(cp) || cp == 0x09 || cp == 0x0A || cp == 0x0D {
+            return true
+        }
+    }
+    false
+}
+
+/// Check for forbidden control characters in metadata text (author/date).
+fn has_forbidden_attr_char(s: str) -> bool {
+    for cp in s.chars() {
+        if is_disallowed_xml_char(cp) || cp == 0x09 || cp == 0x0A || cp == 0x0D {
+            return true
+        }
+    }
+    false
+}
+
+/// Check if edit text contains reserved inline placeholder markers (`⟦` or `⟧`).
+fn has_reserved_marker(s: str) -> bool {
+    for cp in s.chars() {
+        if cp == 0x27E6 || cp == 0x27E7 {
+            return true
+        }
+    }
+    false
+}
+
+/// A single XML byte-span replacement computed from one or more non-overlapping edits.
+struct BytePatch {
+    start: u64
+    end: u64
+    replacement: Vec<u8>
+}
+
+/// One validated, uniquely-located edit inside a barrier-free paragraph segment.
+struct ResolvedEdit {
+    paragraph_index: u64
+    seg_index: u64
+    byte_start: u64
+    byte_end: u64
+    after: str
+}
+
+/// One match located inside a specific barrier-free segment.
+@derive(Copy)
+struct SegMatch {
+    seg_index: u64
+    byte_start: u64
+    byte_end: u64
+}
+
+/// Concatenate a segment's plain run texts and record each run's byte span.
+fn build_seg_text(seg: Segment) -> (str, Vec<u64>, Vec<u64>) {
+    let buf = std.bytes.Bytes.new()
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    for i in 0..seg.runs.len() {
+        let st = buf.len()
+        buf.push_str(seg.runs[i].text)
+        let en = buf.len()
+        starts.push(st)
+        ends.push(en)
+    }
+    let s = bytes_to_str(buf)
+    (s, starts, ends)
+}
+
+/// Find all occurrences (including overlapping) of `needle` inside `haystack`.
+fn find_all_matches(haystack: str, needle: str, seg_index: u64, mut out: Vec<SegMatch>) {
+    if needle.is_empty() || haystack.len() < needle.len() { return }
+    let pos: u64 = 0
+    while pos + needle.len() <= haystack.len() {
+        let found_res: Result<u64, NotFound> = try { haystack.find_from(needle, pos)? }
+        let found = match found_res {
+            .Ok(idx) => idx,
+            .Err(NotFound { .. }) => break,
+        }
+        out.push(SegMatch {
+            seg_index,
+            byte_start: found,
+            byte_end: found + needle.len(),
+        })
+        // Advance to the next UTF-8 character boundary to catch overlapping matches safely.
+        let next = found + 1
+        while next < haystack.len() && !haystack.is_char_boundary(next) {
+            next += 1
+        }
+        pos = next
+    }
+}
+
+/// Append `<w:r>{rpr}<w:{tag} xml:space="preserve">{escaped}</w:{tag}></w:r>`, cloning `<w:rPr>`
+/// verbatim. Runs whose `<w:rPr>` holds `<w:rPrChange>` (or any other `w:id`) are protected
+/// barriers and never become `PlainRun`s, so cloning cannot duplicate or drop revision history.
+fn push_run_xml(
+    mut out: std.bytes.Bytes,
+    xml_bytes: [u8],
+    run: PlainRun,
+    text_tag: str,
+    content: str,
+) {
+    out.push_str("<w:r>")
+    if run.has_rpr && run.rpr_end > run.rpr_start {
+        out.push_bytes(xml_bytes[run.rpr_start..run.rpr_end])
+    }
+    out.push_str("<w:")
+    out.push_str(text_tag)
+    out.push_str(" xml:space=\"preserve\">")
+    xml.escape_text(mut out, content)
+    out.push_str("</w:")
+    out.push_str(text_tag)
+    out.push_str("></w:r>")
+}
+
+/// Find the inclusive `[start_ri, end_ri]` run indices overlapping `[byte_start, byte_end)` in a segment.
+fn touched_run_range(r_starts: Vec<u64>, r_ends: Vec<u64>, byte_start: u64, byte_end: u64) -> (u64, u64) {
+    let start_ri: u64 = 0
+    let found_start: bool = false
+    let end_ri: u64 = 0
+    for ri in 0..r_starts.len() {
+        if !found_start && r_ends[ri] > byte_start {
+            start_ri = ri
+            found_start = true
+        }
+        if r_starts[ri] < byte_end {
+            end_ri = ri
+        }
+    }
+    (start_ri, end_ri)
+}
+
+/// Emit unchanged run slices intersecting `[lo, hi)` preserving each run's `<w:rPr>` verbatim.
+fn emit_unchanged_runs(
+    mut out: std.bytes.Bytes,
+    xml_bytes: [u8],
+    seg: Segment,
+    r_starts: Vec<u64>,
+    r_ends: Vec<u64>,
+    lo: u64,
+    hi: u64,
+) {
+    for ri in 0..seg.runs.len() {
+        if r_ends[ri] > lo && r_starts[ri] < hi {
+            let run = seg.runs[ri]
+            let s_off = if lo > r_starts[ri] { lo - r_starts[ri] } else { 0 }
+            let e_off = if hi < r_ends[ri] { hi - r_starts[ri] } else { run.text.len() }
+            if e_off > s_off {
+                let slice = run.text[s_off..e_off].clone()
+                push_run_xml(mut out, xml_bytes, run, "t", slice)
+            }
+        }
+    }
+}
+
+/// Check whether `s` exceeds `limit` UTF-16 code units (matching .NET / Open-XML-SDK `string.Length`).
+fn exceeds_char_limit(s: str, limit: u64) -> bool {
+    let units: u64 = 0
+    for cp in s.chars() {
+        units += if cp > 0xFFFF { 2 } else { 1 }
+        if units > limit { return true }
+    }
+    false
+}
+
+/// Apply a batch of Track Changes edits to `word/document.xml` using exact byte-span splicing.
+/// Supports multiple non-overlapping edits inside the same single `<w:r>` run.
+pub fn suggest_changes(
+    xml_bytes: [u8],
+    author: str,
+    iso_date: str,
+    changes: Vec<ChangeRequest>,
+) -> PatchResult fails { OoxmlError } {
+    if author.trim().is_empty() {
+        fail make_err("invalid_author", "author must be non-empty")
+    }
+    if exceeds_char_limit(author, MAX_AUTHOR_CHARS) {
+        fail make_err("invalid_author", "author must not exceed $MAX_AUTHOR_CHARS characters")
+    }
+    if has_forbidden_attr_char(author) {
+        fail make_err("invalid_author", "author must not contain disallowed XML 1.0 control characters")
+    }
+    if has_forbidden_attr_char(iso_date) {
+        fail make_err("invalid_date", "iso_date must not contain disallowed XML 1.0 control characters")
+    }
+    if changes.len() == 0 {
+        fail make_err("empty_changes", "changes list must not be empty")
+    }
+
+    let doc = parse_document(xml_bytes)?
+
+    // Gate: refuse documents whose namespace bindings could hide protected elements.
+    if doc.ns_errors.len() > 0 {
+        fail make_err(
+            "unsupported_namespace",
+            "refusing to edit: ${std.text.join(doc.ns_errors, "; ")}",
+        )
+    }
+    // Gate: refuse structurally invalid input before computing any patch.
+    if doc.tag_errors.len() > 0 || doc.field_errors.len() > 0 || doc.id_errors.len() > 0 {
+        let problems: Vec<str> = []
+        for i in 0..doc.tag_errors.len() { problems.push(doc.tag_errors[i].clone()) }
+        for i in 0..doc.id_errors.len() { problems.push(doc.id_errors[i].clone()) }
+        for i in 0..doc.field_errors.len() { problems.push(doc.field_errors[i].clone()) }
+        fail make_err(
+            "invalid_document",
+            "refusing to edit structurally invalid word/document.xml: ${std.text.join(problems, "; ")}",
+        )
+    }
+
+    // Reserve revision IDs for the whole batch up front, within the signed 32-bit ceiling.
+    let needed: u64 = 0
+    for ci in 0..changes.len() {
+        needed += if changes[ci].after.is_empty() { 1 } else { 2 }
+        if needed > MAX_REVISION_ID {
+            fail make_err("id_overflow", "edit batch needs more than $MAX_REVISION_ID revision IDs")
+        }
+    }
+    let base_id: u64 = if doc.has_w_id { doc.max_w_id } else { 0 }
+    if doc.w_id_overflow || base_id > MAX_REVISION_ID || needed > MAX_REVISION_ID - base_id {
+        fail make_err(
+            "id_overflow",
+            "cannot allocate $needed revision IDs: existing w:id values reach the signed 32-bit ceiling ($MAX_REVISION_ID)",
+        )
+    }
+    let next_id: u64 = base_id + 1
+    let revision_ids: Vec<u64> = []
+    let resolved: Vec<ResolvedEdit> = []
+
+    for ci in 0..changes.len() {
+        let ch = changes[ci]
+        if ch.paragraph_index >= doc.paragraphs.len() {
+            fail make_err(
+                "invalid_paragraph_index",
+                "paragraph_index ${ch.paragraph_index} is out of range (document has ${doc.paragraphs.len()} paragraphs)",
+            )
+        }
+        if ch.before.is_empty() {
+            fail make_err("empty_before", "change #$ci has empty 'before' text")
+        }
+        if ch.before == ch.after {
+            fail make_err("no_op_change", "change #$ci has identical 'before' and 'after' text")
+        }
+        if has_forbidden_edit_char(ch.before) || has_forbidden_edit_char(ch.after) {
+            fail make_err("forbidden_control_char", "change #$ci contains forbidden XML 1.0 control character")
+        }
+        if has_reserved_marker(ch.before) || has_reserved_marker(ch.after) {
+            fail make_err("reserved_marker", "change #$ci contains reserved placeholder marker ('⟦' or '⟧')")
+        }
+
+        let p = doc.paragraphs[ch.paragraph_index]
+        let matches: Vec<SegMatch> = []
+        for si in 0..p.segments.len() {
+            let (seg_text, _, _) = build_seg_text(p.segments[si])
+            find_all_matches(seg_text, ch.before, si, mut matches)
+        }
+
+        if matches.len() == 0 {
+            let proj = p.projected_text()
+            if p.raw_text.contains(ch.before) || proj.contains(ch.before) {
+                fail make_err(
+                    "barrier_crossing",
+                    "change #$ci in paragraph ${ch.paragraph_index} crosses or touches a protected barrier (field, bookmark, comment, revision, drawing, math, or non-text run)",
+                )
+            }
+            fail make_err(
+                "not_found",
+                "change #$ci: 'before' text not found in paragraph ${ch.paragraph_index}",
+            )
+        }
+        if matches.len() > 1 {
+            fail make_err(
+                "ambiguous_match",
+                "change #$ci: 'before' text matched ${matches.len()} locations in paragraph ${ch.paragraph_index}; provide more context",
+            )
+        }
+
+        let m = matches[0]
+        resolved.push(ResolvedEdit {
+            paragraph_index: ch.paragraph_index,
+            seg_index: m.seg_index,
+            byte_start: m.byte_start,
+            byte_end: m.byte_end,
+            after: ch.after.clone(),
+        })
+    }
+
+    // Sort edits by (paragraph_index, seg_index, byte_start, byte_end) and reject true text overlaps.
+    resolved.sort_by { a, b =>
+        if a.paragraph_index < b.paragraph_index {
+            .Less
+        } else if a.paragraph_index > b.paragraph_index {
+            .Greater
+        } else if a.seg_index < b.seg_index {
+            .Less
+        } else if a.seg_index > b.seg_index {
+            .Greater
+        } else if a.byte_start < b.byte_start {
+            .Less
+        } else if a.byte_start > b.byte_start {
+            .Greater
+        } else if a.byte_end < b.byte_end {
+            .Less
+        } else if a.byte_end > b.byte_end {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    for ei in 1..resolved.len() {
+        let prev = resolved[ei - 1]
+        let cur = resolved[ei]
+        if prev.paragraph_index == cur.paragraph_index &&
+           prev.seg_index == cur.seg_index &&
+           prev.byte_end > cur.byte_start {
+            fail make_err(
+                "overlapping_changes",
+                "two changes overlap in paragraph ${cur.paragraph_index} segment ${cur.seg_index} (${prev.byte_start}..${prev.byte_end} and ${cur.byte_start}..${cur.byte_end})",
+            )
+        }
+    }
+
+    // Group non-overlapping edits sharing any XML `<w:r>` run into one combined BytePatch.
+    let patches: Vec<BytePatch> = []
+    let gi: u64 = 0
+    while gi < resolved.len() {
+        let first = resolved[gi]
+        let seg = doc.paragraphs[first.paragraph_index].segments[first.seg_index]
+        let (_, r_starts, r_ends) = build_seg_text(seg)
+        let (group_start_ri, group_end_ri) = touched_run_range(r_starts, r_ends, first.byte_start, first.byte_end)
+        let g_end = gi + 1
+        while g_end < resolved.len() {
+            let nxt = resolved[g_end]
+            if nxt.paragraph_index != first.paragraph_index || nxt.seg_index != first.seg_index {
+                break
+            }
+            let (ns, ne) = touched_run_range(r_starts, r_ends, nxt.byte_start, nxt.byte_end)
+            if ns <= group_end_ri {
+                if ne > group_end_ri { group_end_ri = ne }
+                g_end += 1
+            } else {
+                break
+            }
+        }
+
+        let out = std.bytes.Bytes.new()
+        let cur_pos = r_starts[group_start_ri]
+        for ei in gi..g_end {
+            let ed = resolved[ei]
+            if ed.byte_start > cur_pos {
+                emit_unchanged_runs(mut out, xml_bytes, seg, r_starts, r_ends, cur_pos, ed.byte_start)
+            }
+            let (es, ee) = touched_run_range(r_starts, r_ends, ed.byte_start, ed.byte_end)
+            let r_start = seg.runs[es]
+
+            let del_id = next_id
+            next_id += 1
+            revision_ids.push(del_id)
+            out.push_str("<w:del w:id=\"$del_id\" w:author=\"")
+            xml.escape_attr(mut out, author)
+            out.push_str("\" w:date=\"")
+            xml.escape_attr(mut out, iso_date)
+            out.push_str("\">")
+            for ri in es..=ee {
+                let run = seg.runs[ri]
+                let lo = if ri == es { ed.byte_start - r_starts[ri] } else { 0 }
+                let hi = if ri == ee { ed.byte_end - r_starts[ri] } else { run.text.len() }
+                if hi > lo {
+                    let del_slice = run.text[lo..hi].clone()
+                    push_run_xml(mut out, xml_bytes, run, "delText", del_slice)
+                }
+            }
+            out.push_str("</w:del>")
+
+            if !ed.after.is_empty() {
+                let ins_id = next_id
+                next_id += 1
+                revision_ids.push(ins_id)
+                out.push_str("<w:ins w:id=\"$ins_id\" w:author=\"")
+                xml.escape_attr(mut out, author)
+                out.push_str("\" w:date=\"")
+                xml.escape_attr(mut out, iso_date)
+                out.push_str("\">")
+                push_run_xml(mut out, xml_bytes, r_start, "t", ed.after)
+                out.push_str("</w:ins>")
+            }
+
+            cur_pos = ed.byte_end
+        }
+        if cur_pos < r_ends[group_end_ri] {
+            emit_unchanged_runs(mut out, xml_bytes, seg, r_starts, r_ends, cur_pos, r_ends[group_end_ri])
+        }
+
+        patches.push(BytePatch {
+            start: seg.runs[group_start_ri].xml_start,
+            end: seg.runs[group_end_ri].xml_end,
+            replacement: std.bytes.Bytes.into_vec(move out),
+        })
+        gi = g_end
+    }
+
+    // Sort patches by XML byte start ascending (groups are guaranteed disjoint).
+    patches.sort_by { a, b =>
+        if a.start < b.start {
+            .Less
+        } else if a.start > b.start {
+            .Greater
+        } else if a.end < b.end {
+            .Less
+        } else if a.end > b.end {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    // Splice patches without touching any bytes outside replaced run spans.
+    let spliced = std.bytes.Bytes.with_capacity(xml_bytes.len() + 256)
+    let cursor: u64 = 0
+    for pi in 0..patches.len() {
+        let patch = patches[pi]
+        if patch.start > cursor {
+            spliced.push_bytes(xml_bytes[cursor..patch.start])
+        }
+        spliced.push_bytes(patch.replacement.view_of())
+        cursor = patch.end
+    }
+    if cursor < xml_bytes.len() {
+        spliced.push_bytes(xml_bytes[cursor..xml_bytes.len()])
+    }
+
+    PatchResult {
+        xml_bytes: std.bytes.Bytes.into_vec(move spliced),
+        meta: PatchMeta {
+            applied_count: changes.len(),
+            revision_ids,
+            date: iso_date.clone(),
+        },
+    }
+}
+
+/// Validate `word/document.xml` structure, ID uniqueness, field balance, Zotero integrity,
+/// and `REF` bookmark targets.
+pub fn validate_document(xml_bytes: [u8]) -> ValidationReport {
+    let errors: Vec<str> = []
+    let warnings: Vec<str> = []
+    let doc_res: Result<ParsedDoc, OoxmlError> = try { parse_document(xml_bytes)? }
+    let doc = match doc_res {
+        .Ok(d) => d,
+        .Err(e) => {
+            errors.push("${e.code}: ${e.message}")
+            return ValidationReport {
+                valid: false,
+                errors,
+                warnings,
+                paragraph_count: 0,
+                bookmark_count: 0,
+                field_count: 0,
+                zotero_field_count: 0,
+                revision_count: 0,
+            }
+        }
+    }
+
+    for i in 0..doc.ns_errors.len() { errors.push("unsupported_namespace: ${doc.ns_errors[i]}") }
+    for i in 0..doc.tag_errors.len() { errors.push(doc.tag_errors[i].clone()) }
+    for i in 0..doc.id_errors.len() { errors.push(doc.id_errors[i].clone()) }
+    for i in 0..doc.field_errors.len() { errors.push(doc.field_errors[i].clone()) }
+    if doc.w_id_overflow {
+        warnings.push("Some w:id values exceed the signed 32-bit range ($MAX_REVISION_ID); tracked-change edits will be refused")
+    }
+
+    // Check bookmark start/end pairing.
+    for i in 0..doc.bookmark_start_ids.len() {
+        let bid = doc.bookmark_start_ids[i]
+        if !vec_contains_str(doc.bookmark_end_ids, bid) {
+            errors.push("Unmatched w:bookmarkStart w:id=\"$bid\" without w:bookmarkEnd")
+        }
+    }
+    for i in 0..doc.bookmark_end_ids.len() {
+        let bid = doc.bookmark_end_ids[i]
+        if !vec_contains_str(doc.bookmark_start_ids, bid) {
+            errors.push("Unmatched w:bookmarkEnd w:id=\"$bid\" without w:bookmarkStart")
+        }
+    }
+
+    // Check comment range start/end pairing.
+    for i in 0..doc.comment_start_ids.len() {
+        let cid = doc.comment_start_ids[i]
+        if !vec_contains_str(doc.comment_end_ids, cid) {
+            warnings.push("Unmatched w:commentRangeStart w:id=\"$cid\" without w:commentRangeEnd")
+        }
+    }
+    for i in 0..doc.comment_end_ids.len() {
+        let cid = doc.comment_end_ids[i]
+        if !vec_contains_str(doc.comment_start_ids, cid) {
+            warnings.push("Unmatched w:commentRangeEnd w:id=\"$cid\" without w:commentRangeStart")
+        }
+    }
+
+    // Collect bookmark names for REF target checks.
+    let bm_names: Set<str> = Set.new()
+    for i in 0..doc.bookmarks.len() {
+        if !doc.bookmarks[i].name.is_empty() {
+            let _ = bm_names.insert(doc.bookmarks[i].name.clone())
+        }
+    }
+
+    // Check fields: Zotero integrity and REF targets.
+    let zotero_count: u64 = 0
+    for i in 0..doc.fields.len() {
+        let f = doc.fields[i]
+        if f.is_zotero {
+            zotero_count += 1
+            if f.instr.trim().is_empty() {
+                errors.push("Zotero field starting at paragraph ${f.start_paragraph} has empty instruction")
+            }
+            if f.is_complex && !f.has_separate {
+                errors.push("Zotero field ${f.zotero_kind} starting at paragraph ${f.start_paragraph} is missing w:fldChar separate")
+            }
+            if f.instr.contains("CSL_CITATION") {
+                let first_opt: Option<u64> = .None
+                let last_opt: Option<u64> = .None
+                for bi in 0..f.instr.len() {
+                    let b = f.instr.byte(bi)
+                    if b == '{' && first_opt.is_none() {
+                        first_opt = .Some(bi)
+                    }
+                    if b == '}' {
+                        last_opt = .Some(bi)
+                    }
+                }
+                match (first_opt, last_opt) {
+                    (.Some(lo), .Some(hi)) => {
+                        if hi < lo {
+                            errors.push("Zotero CSL_CITATION field starting at paragraph ${f.start_paragraph} has malformed JSON payload braces")
+                        } else {
+                            let json_slice = f.instr[lo..hi + 1].trim()
+                            let parsed_res: Result<std.json.Value, std.json.Bad> = try { std.json.Value.parse(json_slice)? }
+                            if parsed_res is .Err(je) {
+                                errors.push("Zotero CSL_CITATION field starting at paragraph ${f.start_paragraph} has malformed JSON payload: ${je.format()}")
+                            }
+                        }
+                    }
+                    _ => {
+                        errors.push("Zotero CSL_CITATION field starting at paragraph ${f.start_paragraph} is missing JSON payload")
+                    }
+                }
+            }
+        }
+        if f.ref_target is .Some(target) {
+            if !bm_names.contains(target) {
+                errors.push("Broken REF target \"$target\" in field starting at paragraph ${f.start_paragraph}")
+            }
+        }
+    }
+
+    ValidationReport {
+        valid: errors.len() == 0,
+        errors,
+        warnings,
+        paragraph_count: doc.paragraphs.len(),
+        bookmark_count: doc.bookmarks.len(),
+        field_count: doc.fields.len(),
+        zotero_field_count: zotero_count,
+        revision_count: doc.revisions.len(),
+    }
+}

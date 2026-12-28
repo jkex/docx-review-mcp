@@ -1,0 +1,6 @@
+Package {
+    name: "docx_mcp"
+    entry: "docx_mcp.main"
+    caps: [.Stdio, .Fs, .Clock]
+    deps: [Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }, Dep { name: "zip", source: .Blood }, Dep { name: "xml", source: .Blood }, Dep { name: "mcp", source: .Blood }]
+}

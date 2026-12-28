@@ -1,0 +1,491 @@
+namespace docx_mcp;
+
+@derive(std.Json)
+struct OutlineArgs {
+    path: str
+}
+
+@derive(std.Json)
+struct ReadArgs {
+    path: str
+    start_p: Option<u64> = .None
+    end_p: Option<u64> = .None
+}
+
+@derive(std.Json)
+struct SuggestChangesArgs {
+    path: str
+    output_path: str
+    author: str
+    changes: Vec<docx_mcp.ooxml.ChangeRequest>
+}
+
+@derive(std.Json)
+struct ValidateArgs {
+    path: str
+}
+
+@derive(std.Json)
+struct ReadCommentsArgs {
+    path: str
+}
+
+@derive(std.Json)
+struct AddCommentsArgs {
+    path: str
+    output_path: str
+    author: str
+    comments: Vec<docx_mcp.comments.AddCommentRequest>
+}
+
+@derive(std.Json)
+struct EditCommentArgs {
+    path: str
+    output_path: str
+    comment_id: str
+    author: str
+    action: str
+    new_text: Option<str> = .None
+}
+
+@derive(std.Json)
+struct ListChangesArgs {
+    path: str
+}
+
+@derive(std.Json)
+struct UpdateChangeArgs {
+    path: str
+    output_path: str
+    change_id: str
+    author: str
+    action: str
+    new_after: Option<str> = .None
+}
+
+@derive(std.Json)
+struct ReadFeedbackArgs {
+    path: str
+    previous_path: Option<str> = .None
+    agent_author: Option<str> = .None
+}
+
+const SERVER_INSTRUCTIONS: str = "Use docx_outline, docx_read_feedback, docx_read_comments, and docx_list_changes to inspect the document and existing review feedback; read paragraphs with docx_read; apply edits with docx_suggest_changes, docx_update_change, docx_add_comments, and docx_edit_comment; and verify every output with docx_validate. Always write to a new output_path (never overwrite the input file). Use a consistent author name so you can later update or revert your own Track Changes and comments. Never edit across ⟦...⟧ barrier placeholders (Zotero citations, bookmarks, fields, comments, revisions, drawings, or math)."
+
+fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let outline_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"path":{"type":"string","description":"Path to the input .docx file"}},"required":["path"],"additionalProperties":false}"#
+    )?
+    let read_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"path":{"type":"string","description":"Path to the input .docx file"},"start_p":{"type":"integer","minimum":0,"description":"Inclusive 0-based start paragraph index (default 0)"},"end_p":{"type":"integer","minimum":0,"description":"Inclusive 0-based end paragraph index (default min(paragraph_count-1, start_p+49))"}},"required":["path"],"additionalProperties":false}"#
+    )?
+    let suggest_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"path":{"type":"string","description":"Path to the input .docx file (never modified in place)"},"output_path":{"type":"string","description":"Path to write the patched .docx file (must differ from path)"},"author":{"type":"string","description":"Author name recorded on w:del/w:ins elements"},"changes":{"type":"array","minItems":1,"items":{"type":"object","properties":{"paragraph_index":{"type":"integer","minimum":0},"before":{"type":"string","minLength":1},"after":{"type":"string"}},"required":["paragraph_index","before","after"],"additionalProperties":false}}},"required":["path","output_path","author","changes"],"additionalProperties":false}"#
+    )?
+    let validate_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"path":{"type":"string","description":"Path to the .docx file to validate"}},"required":["path"],"additionalProperties":false}"#
+    )?
+    let read_comments_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"path":{"type":"string","description":"Path to the input .docx file"}},"required":["path"],"additionalProperties":false}"#
+    )?
+    let add_comments_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"path":{"type":"string","description":"Path to the input .docx file (never modified in place)"},"output_path":{"type":"string","description":"Path to write the new .docx file (must differ from path)"},"author":{"type":"string","description":"Author name recorded on new comments"},"comments":{"type":"array","minItems":1,"items":{"type":"object","properties":{"paragraph_index":{"type":"integer","minimum":0,"description":"0-based paragraph index for a new anchored comment"},"anchor_text":{"type":"string","minLength":1,"description":"Unique plain text anchor within the target paragraph"},"reply_to_comment_id":{"type":"string","minLength":1,"description":"Existing comment w:id to reply to"},"text":{"type":"string","minLength":1,"description":"Comment text"}},"required":["text"],"additionalProperties":false}}},"required":["path","output_path","author","comments"],"additionalProperties":false}"#
+    )?
+    let edit_comment_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"path":{"type":"string","description":"Path to the input .docx file (never modified in place)"},"output_path":{"type":"string","description":"Path to write the new .docx file (must differ from path)"},"comment_id":{"type":"string","description":"Target comment w:id"},"author":{"type":"string","description":"Author name that must match the comment owner"},"action":{"type":"string","enum":["replace","delete"],"description":"Whether to replace the comment text or delete the comment"},"new_text":{"type":"string","description":"Replacement comment text (required when action is 'replace')"}},"required":["path","output_path","comment_id","author","action"],"additionalProperties":false}"#
+    )?
+    let list_changes_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"path":{"type":"string","description":"Path to the input .docx file"}},"required":["path"],"additionalProperties":false}"#
+    )?
+    let update_change_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"path":{"type":"string","description":"Path to the input .docx file (never modified in place)"},"output_path":{"type":"string","description":"Path to write the new .docx file (must differ from path)"},"change_id":{"type":"string","description":"Logical change_id from docx_list_changes (or unambiguous del_id/ins_id)"},"author":{"type":"string","description":"Author name that must match the Track Change owner"},"action":{"type":"string","enum":["replace","revert"],"description":"Whether to replace the change's after text or revert it"},"new_after":{"type":"string","description":"Replacement text (required when action is 'replace'; empty string converts a replace into a delete)"}},"required":["path","output_path","change_id","author","action"],"additionalProperties":false}"#
+    )?
+    let read_feedback_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"path":{"type":"string","description":"Path to the current .docx file"},"previous_path":{"type":"string","description":"Optional earlier .docx snapshot to compute Track Change dispositions against"},"agent_author":{"type":"string","description":"Optional author name to separate agent threads/changes from user comments"}},"required":["path"],"additionalProperties":false}"#
+    )?
+
+    let t_outline = mcp.Tool.new(
+        "docx_outline",
+        "Inspect a .docx document's headings, paragraph count, bookmarks, Zotero fields, and existing tracked revisions.",
+        outline_schema,
+    ).with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(true), idempotent_hint: .Some(true) })
+
+    let t_read = mcp.Tool.new(
+        "docx_read",
+        "Read top-level body paragraphs with opaque inline barrier placeholders (fields, bookmarks, comments, revisions, drawings, math).",
+        read_schema,
+    ).with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(true), idempotent_hint: .Some(true) })
+
+    let t_suggest = mcp.Tool.new(
+        "docx_suggest_changes",
+        "Apply exact byte-span Word Track Changes (w:del/w:ins) edits to a copy of a .docx file while preserving untouched ZIP entries, XML namespaces, Zotero fields, and bookmarks.",
+        suggest_schema,
+    ).with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(false), destructive_hint: .Some(false) })
+
+    let t_validate = mcp.Tool.new(
+        "docx_validate",
+        "Validate a .docx archive (ZIP CRC-32/sizes, required OPC parts, XML well-formedness, unique w:ids, balanced w:fldChar fields, intact Zotero fields, and REF bookmark targets).",
+        validate_schema,
+    ).with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(true), idempotent_hint: .Some(true) })
+
+    let t_read_comments = mcp.Tool.new(
+        "docx_read_comments",
+        "Read all Word comments with author, date, text, threading (parent_id), resolved status (done), paragraph index, and anchor text.",
+        read_comments_schema,
+    ).with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(true), idempotent_hint: .Some(true) })
+
+    let t_add_comments = mcp.Tool.new(
+        "docx_add_comments",
+        "Add anchored Word comments and/or threaded replies to a copy of a .docx file while preserving untouched ZIP entries, Zotero fields, and bookmarks.",
+        add_comments_schema,
+    ).with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(false), destructive_hint: .Some(false) })
+
+    let t_edit_comment = mcp.Tool.new(
+        "docx_edit_comment",
+        "Replace text or delete an existing Word comment owned by author in a copy of a .docx file.",
+        edit_comment_schema,
+    ).with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(false), destructive_hint: .Some(false) })
+
+    let t_list_changes = mcp.Tool.new(
+        "docx_list_changes",
+        "List all open top-level Word Track Changes (pairing adjacent w:del/w:ins into replace entries) with change_id, author, date, before, and after text.",
+        list_changes_schema,
+    ).with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(true), idempotent_hint: .Some(true) })
+
+    let t_update_change = mcp.Tool.new(
+        "docx_update_change",
+        "Replace the after text or revert an existing Word Track Change owned by author in a copy of a .docx file.",
+        update_change_schema,
+    ).with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(false), destructive_hint: .Some(false) })
+
+    let t_read_feedback = mcp.Tool.new(
+        "docx_read_feedback",
+        "Summarize comment threads, user comments, open Track Changes, and (given previous_path) dispositions of prior Track Changes (pending/accepted/rejected/modified).",
+        read_feedback_schema,
+    ).with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(true), idempotent_hint: .Some(true) })
+
+    mcp.Catalog.new(mcp.Catalog.Spec {
+        tools: [
+            t_outline,
+            t_read,
+            t_suggest,
+            t_validate,
+            t_read_comments,
+            t_add_comments,
+            t_edit_comment,
+            t_list_changes,
+            t_update_change,
+            t_read_feedback,
+        ],
+    })?
+}
+
+/// Normalize an RFC 3339 timestamp to whole-second UTC (`YYYY-MM-DDTHH:MM:SSZ`)
+/// by stripping any fractional-second component (`.nnnnnnnnn`) before the timezone designator.
+fn format_utc_whole_seconds(rfc3339: str) -> str {
+    let t_pos: Option<u64> = .None
+    let dot: Option<u64> = .None
+    let tz: Option<u64> = .None
+    for i in 0..rfc3339.len() {
+        let b = rfc3339.byte(i)
+        if b == 'T' && t_pos.is_none() {
+            t_pos = .Some(i)
+        } else if t_pos.is_some() {
+            if b == '.' && dot.is_none() {
+                dot = .Some(i)
+            } else if (b == 'Z' || b == 'z' || b == '+' || b == '-') && tz.is_none() {
+                tz = .Some(i)
+            }
+        }
+    }
+    match (dot, tz) {
+        (.Some(d), .Some(z)) => {
+            if d < z {
+                "${rfc3339[0..d]}${rfc3339[z..rfc3339.len()]}"
+            } else {
+                rfc3339.clone()
+            }
+        }
+        _ => rfc3339.clone(),
+    }
+}
+
+fn handle_tool_call(call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock } {
+    if call.name == "docx_outline" {
+        let args_res: Result<OutlineArgs, std.json.Bad> = try { call.decode()? }
+        let args = match args_res {
+            .Ok(a) => a,
+            .Err(e) => return mcp.Tool.Result.error("invalid arguments: ${e.format()}"),
+        }
+        let ds_res: Result<(Vec<u8>, Vec<u8>), docx_mcp.docx_io.IoError> = try { docx_mcp.docx_io.read_document_and_styles(args.path)? }
+        let (xml_bytes, styles_bytes) = match ds_res {
+            .Ok(pair) => pair,
+            .Err(e) => return mcp.Tool.Result.error("${e.code}: ${e.message}"),
+        }
+        let rep_res: Result<docx_mcp.ooxml.OutlineReport, docx_mcp.ooxml.OoxmlError> = try {
+            if styles_bytes.len() > 0 {
+                docx_mcp.ooxml.outline_with_styles(xml_bytes.view_of(), styles_bytes.view_of())?
+            } else {
+                docx_mcp.ooxml.outline(xml_bytes.view_of())?
+            }
+        }
+        let report = match rep_res {
+            .Ok(r) => r,
+            .Err(e) => return mcp.Tool.Result.error("${e.code}: ${e.message}"),
+        }
+        return mcp.Tool.Result.text(std.json.encode(report))
+    }
+
+    if call.name == "docx_read" {
+        let args_res: Result<ReadArgs, std.json.Bad> = try { call.decode()? }
+        let args = match args_res {
+            .Ok(a) => a,
+            .Err(e) => return mcp.Tool.Result.error("invalid arguments: ${e.format()}"),
+        }
+        let xml_res: Result<Vec<u8>, docx_mcp.docx_io.IoError> = try { docx_mcp.docx_io.read_document_xml(args.path)? }
+        let xml_bytes = match xml_res {
+            .Ok(b) => b,
+            .Err(e) => return mcp.Tool.Result.error("${e.code}: ${e.message}"),
+        }
+        let start_p = args.start_p ?? 0
+        let end_p = args.end_p ?? (if start_p > std.u64.MAX - 49 { std.u64.MAX } else { start_p + 49 })
+        let read_res: Result<docx_mcp.ooxml.ReadResult, docx_mcp.ooxml.OoxmlError> = try { docx_mcp.ooxml.read_paragraphs(xml_bytes.view_of(), start_p, end_p)? }
+        let result = match read_res {
+            .Ok(r) => r,
+            .Err(e) => return mcp.Tool.Result.error("${e.code}: ${e.message}"),
+        }
+        return mcp.Tool.Result.text(std.json.encode(result))
+    }
+
+    if call.name == "docx_suggest_changes" {
+        let args_res: Result<SuggestChangesArgs, std.json.Bad> = try { call.decode()? }
+        let args = match args_res {
+            .Ok(a) => a,
+            .Err(e) => return mcp.Tool.Result.error("invalid arguments: ${e.format()}"),
+        }
+        let now = std.sys.Clock.wall()
+        let iso_date = format_utc_whole_seconds(std.time.format_rfc3339(now))
+        let patch_res: Result<docx_mcp.docx_io.SuggestWriteResult, docx_mcp.docx_io.IoError> = try {
+            docx_mcp.docx_io.patch_docx_file(
+                args.path,
+                args.output_path,
+                args.author,
+                iso_date,
+                args.changes,
+            )?
+        }
+        let result = match patch_res {
+            .Ok(r) => r,
+            .Err(e) => return mcp.Tool.Result.error("${e.code}: ${e.message}"),
+        }
+        return mcp.Tool.Result.text(std.json.encode(result))
+    }
+
+    if call.name == "docx_validate" {
+        let args_res: Result<ValidateArgs, std.json.Bad> = try { call.decode()? }
+        let args = match args_res {
+            .Ok(a) => a,
+            .Err(e) => return mcp.Tool.Result.error("invalid arguments: ${e.format()}"),
+        }
+        let report = docx_mcp.docx_io.validate_docx(args.path)
+        return mcp.Tool.Result.text(std.json.encode(report))
+    }
+
+    if call.name == "docx_read_comments" {
+        let args_res: Result<ReadCommentsArgs, std.json.Bad> = try { call.decode()? }
+        let args = match args_res {
+            .Ok(a) => a,
+            .Err(e) => return mcp.Tool.Result.error("invalid arguments: ${e.format()}"),
+        }
+        let c_res: Result<Vec<docx_mcp.comments.CommentInfo>, docx_mcp.docx_io.IoError> = try {
+            docx_mcp.docx_io.read_comments_file(args.path)?
+        }
+        let comments = match c_res {
+            .Ok(c) => c,
+            .Err(e) => return mcp.Tool.Result.error("${e.code}: ${e.message}"),
+        }
+        return mcp.Tool.Result.text(std.json.encode(comments))
+    }
+
+    if call.name == "docx_add_comments" {
+        let args_res: Result<AddCommentsArgs, std.json.Bad> = try { call.decode()? }
+        let args = match args_res {
+            .Ok(a) => a,
+            .Err(e) => return mcp.Tool.Result.error("invalid arguments: ${e.format()}"),
+        }
+        let now = std.sys.Clock.wall()
+        let iso_date = format_utc_whole_seconds(std.time.format_rfc3339(now))
+        let res: Result<docx_mcp.docx_io.CommentsWriteResult, docx_mcp.docx_io.IoError> = try {
+            docx_mcp.docx_io.add_comments_file(
+                args.path,
+                args.output_path,
+                args.author,
+                iso_date,
+                args.comments,
+            )?
+        }
+        let result = match res {
+            .Ok(r) => r,
+            .Err(e) => return mcp.Tool.Result.error("${e.code}: ${e.message}"),
+        }
+        return mcp.Tool.Result.text(std.json.encode(result))
+    }
+
+    if call.name == "docx_edit_comment" {
+        let args_res: Result<EditCommentArgs, std.json.Bad> = try { call.decode()? }
+        let args = match args_res {
+            .Ok(a) => a,
+            .Err(e) => return mcp.Tool.Result.error("invalid arguments: ${e.format()}"),
+        }
+        let now = std.sys.Clock.wall()
+        let iso_date = format_utc_whole_seconds(std.time.format_rfc3339(now))
+        let res: Result<docx_mcp.docx_io.CommentsWriteResult, docx_mcp.docx_io.IoError> = try {
+            docx_mcp.docx_io.edit_comment_file(
+                args.path,
+                args.output_path,
+                args.comment_id,
+                args.author,
+                iso_date,
+                args.action,
+                args.new_text,
+            )?
+        }
+        let result = match res {
+            .Ok(r) => r,
+            .Err(e) => return mcp.Tool.Result.error("${e.code}: ${e.message}"),
+        }
+        return mcp.Tool.Result.text(std.json.encode(result))
+    }
+
+    if call.name == "docx_list_changes" {
+        let args_res: Result<ListChangesArgs, std.json.Bad> = try { call.decode()? }
+        let args = match args_res {
+            .Ok(a) => a,
+            .Err(e) => return mcp.Tool.Result.error("invalid arguments: ${e.format()}"),
+        }
+        let res: Result<Vec<docx_mcp.revisions.TrackedChangeInfo>, docx_mcp.docx_io.IoError> = try {
+            docx_mcp.docx_io.list_changes_file(args.path)?
+        }
+        let changes = match res {
+            .Ok(c) => c,
+            .Err(e) => return mcp.Tool.Result.error("${e.code}: ${e.message}"),
+        }
+        return mcp.Tool.Result.text(std.json.encode(changes))
+    }
+
+    if call.name == "docx_update_change" {
+        let args_res: Result<UpdateChangeArgs, std.json.Bad> = try { call.decode()? }
+        let args = match args_res {
+            .Ok(a) => a,
+            .Err(e) => return mcp.Tool.Result.error("invalid arguments: ${e.format()}"),
+        }
+        let now = std.sys.Clock.wall()
+        let iso_date = format_utc_whole_seconds(std.time.format_rfc3339(now))
+        let res: Result<docx_mcp.docx_io.UpdateChangeWriteResult, docx_mcp.docx_io.IoError> = try {
+            docx_mcp.docx_io.update_change_file(
+                args.path,
+                args.output_path,
+                args.change_id,
+                args.author,
+                iso_date,
+                args.action,
+                args.new_after,
+            )?
+        }
+        let result = match res {
+            .Ok(r) => r,
+            .Err(e) => return mcp.Tool.Result.error("${e.code}: ${e.message}"),
+        }
+        return mcp.Tool.Result.text(std.json.encode(result))
+    }
+
+    if call.name == "docx_read_feedback" {
+        let args_res: Result<ReadFeedbackArgs, std.json.Bad> = try { call.decode()? }
+        let args = match args_res {
+            .Ok(a) => a,
+            .Err(e) => return mcp.Tool.Result.error("invalid arguments: ${e.format()}"),
+        }
+        let res: Result<docx_mcp.docx_io.FeedbackReport, docx_mcp.docx_io.IoError> = try {
+            docx_mcp.docx_io.read_feedback_file(
+                args.path,
+                args.previous_path,
+                args.agent_author,
+            )?
+        }
+        let report = match res {
+            .Ok(r) => r,
+            .Err(e) => return mcp.Tool.Result.error("${e.code}: ${e.message}"),
+        }
+        return mcp.Tool.Result.text(std.json.encode(report))
+    }
+
+    mcp.Tool.Result.error("unknown tool: ${call.name}")
+}
+
+fn run_server() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let cat_res: Result<mcp.Catalog, mcp.Error> = try { build_catalog()? }
+    let catalog = match cat_res {
+        .Ok(c) => c,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("docx-mcp: failed to build catalog: $e")
+            return 1
+        }
+    }
+    let config = mcp.Session.Config.new("docx-mcp", "0.1.0")
+    config.instructions = .Some(SERVER_INSTRUCTIONS)
+    let sess_res: Result<mcp.Session, mcp.Error> = try { mcp.Session.new(move config, move catalog)? }
+    let session = match sess_res {
+        .Ok(s) => s,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("docx-mcp: failed to create session: $e")
+            return 1
+        }
+    }
+    let runner = mcp.stdio.Runner.new()
+
+    while true {
+        let evt_res: Result<Option<mcp.Event>, mcp.stdio.Error> = try { runner.next(mut session)? }
+        let evt = match evt_res {
+            .Ok(ev) => ev,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("docx-mcp: stdio error: $e")
+                return 1
+            }
+        }
+        match evt {
+            .None => break,
+            .Some(event) => match event {
+                .CallTool { call } => {
+                    let result = handle_tool_call(call)
+                    let _ = session.reply_tool(call.id, move result)
+                }
+                .Initialized { .. } | .Cancelled { .. } | .LogLevelChanged { .. } => ()
+                .ListResources { request } => {
+                    let _ = session.reply_error(request.id, jsonrpc.RpcError { code: -32601, message: "resources not supported" })
+                }
+                .ReadResource { request } => {
+                    let _ = session.reply_error(request.id, jsonrpc.RpcError { code: -32601, message: "resources not supported" })
+                }
+                .ListPrompts { request } => {
+                    let _ = session.reply_error(request.id, jsonrpc.RpcError { code: -32601, message: "prompts not supported" })
+                }
+                .GetPrompt { request } => {
+                    let _ = session.reply_error(request.id, jsonrpc.RpcError { code: -32601, message: "prompts not supported" })
+                }
+            }
+        }
+    }
+
+    let flush_res: Result<bool, mcp.stdio.Error> = try { runner.flush(mut session)? }
+    if flush_res is .Err(e) {
+        std.sys.Stdio.eprintln("docx-mcp: flush error: $e")
+        return 1
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.Clock.Live } {
+        run_server()
+    }
+}

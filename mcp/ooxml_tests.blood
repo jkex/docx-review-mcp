@@ -1,0 +1,941 @@
+fn sample_doc_xml() -> str {
+    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" mc:Ignorable="w14"><w:body><w:p w14:paraId="00000001"><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:bookmarkStart w:id="0" w:name="Methods"/><w:r><w:rPr><w:b/></w:rPr><w:t>Methods</w:t></w:r><w:bookmarkEnd w:id="0"/></w:p><w:p w14:paraId="00000002"><w:r><w:t xml:space="preserve">This chapter describes the method used to evaluate the results.</w:t></w:r></w:p><w:p w14:paraId="00000003"><w:r w:rsidR="001"><w:t xml:space="preserve">Multi </w:t></w:r><w:proofErr w:type="spellStart"/><w:r w:rsidR="002"><w:rPr><w:i/></w:rPr><w:t>run</w:t></w:r><w:proofErr w:type="spellEnd"/><w:r w:rsidR="003"><w:t xml:space="preserve"> sentence here.</w:t></w:r></w:p><w:p w14:paraId="00000004"><w:r><w:t xml:space="preserve">Claim </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_ITEM CSL_CITATION {"citationItems":[{"id":"k1"}]} </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>(Smith, 2024)</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t xml:space="preserve"> and see </w:t></w:r><w:fldSimple w:instr=" REF Methods "><w:r><w:t>Methods</w:t></w:r></w:fldSimple><w:r><w:t>.</w:t></w:r></w:p><w:p w14:paraId="00000005"><w:r><w:t xml:space="preserve">Before </w:t></w:r><w:r><w:drawing><w:txbxContent><w:p><w:r><w:t>Nested textbox</w:t></w:r></w:p></w:txbxContent></w:drawing></w:r><w:r><w:t xml:space="preserve"> after.</w:t></w:r></w:p><w:p w14:paraId="00000006"><w:r><w:t xml:space="preserve">Dup dup dup.</w:t></w:r></w:p><w:p w14:paraId="00000007"><w:r><w:t xml:space="preserve">Math </w:t></w:r><m:oMath><m:r><m:t>x+1</m:t></m:r></m:oMath><w:r><w:t xml:space="preserve"> end.</w:t></w:r></w:p><w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>"#
+}
+
+fn make_docx_bytes(doc_xml: str) -> Vec<u8> fails { zip.Error } {
+    let z = zip.Archive.new()
+    let ct = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#
+    let rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#
+    let styles = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>"#
+    z.put("[Content_Types].xml", std.bytes.of_str(ct).view_of(), .Deflated)?
+    z.put("_rels/.rels", std.bytes.of_str(rels).view_of(), .Deflated)?
+    z.put("word/styles.xml", std.bytes.of_str(styles).view_of(), .Deflated)?
+    z.put("word/document.xml", std.bytes.of_str(doc_xml).view_of(), .Deflated)?
+    zip.Archive.to_bytes(z)
+}
+
+test "outline extracts headings, bookmarks, zotero fields and ignores nested paragraphs" {
+    let xml = std.bytes.of_str(sample_doc_xml())
+    let rep = docx_mcp.ooxml.outline(xml.view_of())?
+    assert rep.paragraph_count == 7
+    assert rep.headings.len() == 1
+    assert rep.headings[0].paragraph_index == 0
+    assert rep.headings[0].style == "Heading1"
+    assert rep.headings[0].level == 1
+    assert rep.bookmarks.len() == 1
+    assert rep.bookmarks[0].name == "Methods"
+    assert rep.zotero_fields.len() == 1
+    assert rep.zotero_fields[0].kind == "ZOTERO_ITEM"
+    assert rep.zotero_fields[0].display_text == "(Smith, 2024)"
+    assert rep.zotero_fields[0].has_separate
+}
+
+test "read_paragraphs projects barrier placeholders" {
+    let xml = std.bytes.of_str(sample_doc_xml())
+    let res = docx_mcp.ooxml.read_paragraphs(xml.view_of(), 0, 6)?
+    assert res.paragraphs.len() == 7
+    assert res.paragraphs[0].text == "⟦BOOKMARK:Methods⟧Methods⟦/BOOKMARK:0⟧"
+    assert res.paragraphs[2].text == "Multi run sentence here."
+    assert res.paragraphs[3].text == "Claim ⟦FIELD:ZOTERO_ITEM⟧ and see ⟦FIELD:REF⟧."
+    assert res.paragraphs[4].text == "Before ⟦DRAWING⟧ after."
+    assert res.paragraphs[6].text == "Math ⟦MATH⟧ end."
+}
+
+test "single-run partial replacement preserves namespaces, prefix, suffix and allocates unique w:id" {
+    let xml = std.bytes.of_str(sample_doc_xml())
+    let changes: Vec<docx_mcp.ooxml.ChangeRequest> = [docx_mcp.ooxml.ChangeRequest {
+        paragraph_index: 1,
+        before: "method",
+        after: "approach <v2> & \"final\" 'ok'",
+    }]
+    let res = docx_mcp.ooxml.suggest_changes(xml.view_of(), "A & B <\"ed'>", "2026-12-27T22:00:00Z", changes)?
+    let out_str = std.text.from_utf8(res.xml_bytes)?
+    assert res.meta.applied_count == 1
+    assert res.meta.revision_ids.len() == 2
+    assert res.meta.revision_ids[0] == 1
+    assert res.meta.revision_ids[1] == 2
+    assert out_str.contains("w14:paraId=\"00000002\"")
+    assert out_str.contains("<w:t xml:space=\"preserve\">This chapter describes the </w:t>")
+    assert out_str.contains("<w:del w:id=\"1\" w:author=\"A &amp; B &lt;&quot;ed&apos;&gt;\" w:date=\"2026-12-27T22:00:00Z\">")
+    assert out_str.contains("<w:delText xml:space=\"preserve\">method</w:delText>")
+    assert out_str.contains("<w:ins w:id=\"2\" w:author=\"A &amp; B &lt;&quot;ed&apos;&gt;\" w:date=\"2026-12-27T22:00:00Z\">")
+    assert out_str.contains("approach &lt;v2&gt; &amp;")
+    assert out_str.contains("<w:t xml:space=\"preserve\"> used to evaluate the results.</w:t>")
+    assert out_str.contains("ADDIN ZOTERO_ITEM CSL_CITATION")
+    assert out_str.contains("w:instr=\" REF Methods \"")
+    let v = docx_mcp.ooxml.validate_document(std.bytes.of_str(out_str).view_of())
+    assert v.valid
+    assert v.zotero_field_count == 1
+}
+
+test "multi-run replacement across proofErr and rsidR preserves inline rPr" {
+    let xml = std.bytes.of_str(sample_doc_xml())
+    let changes: Vec<docx_mcp.ooxml.ChangeRequest> = [docx_mcp.ooxml.ChangeRequest {
+        paragraph_index: 2,
+        before: "Multi run sentence",
+        after: "Unified phrase",
+    }]
+    let res = docx_mcp.ooxml.suggest_changes(xml.view_of(), "Reviewer", "2026-12-27T22:00:00Z", changes)?
+    let out_str = std.text.from_utf8(res.xml_bytes)?
+    assert out_str.contains("<w:delText xml:space=\"preserve\">Multi </w:delText>")
+    assert out_str.contains("<w:rPr><w:i/></w:rPr><w:delText xml:space=\"preserve\">run</w:delText>")
+    assert out_str.contains("<w:delText xml:space=\"preserve\"> sentence</w:delText>")
+    assert out_str.contains("<w:ins w:id=\"2\" w:author=\"Reviewer\" w:date=\"2026-12-27T22:00:00Z\"><w:r><w:t xml:space=\"preserve\">Unified phrase</w:t></w:r></w:ins>")
+    assert out_str.contains("<w:t xml:space=\"preserve\"> here.</w:t>")
+    let v = docx_mcp.ooxml.validate_document(std.bytes.of_str(out_str).view_of())
+    assert v.valid
+}
+
+test "pure deletion emits w:del without w:ins" {
+    let xml = std.bytes.of_str(sample_doc_xml())
+    let changes: Vec<docx_mcp.ooxml.ChangeRequest> = [docx_mcp.ooxml.ChangeRequest {
+        paragraph_index: 1,
+        before: " used to evaluate",
+        after: "",
+    }]
+    let res = docx_mcp.ooxml.suggest_changes(xml.view_of(), "Editor", "2026-12-27T22:00:00Z", changes)?
+    let out_str = std.text.from_utf8(res.xml_bytes)?
+    assert res.meta.revision_ids.len() == 1
+    assert out_str.contains("<w:del w:id=\"1\"")
+    assert !out_str.contains("<w:ins ")
+    assert docx_mcp.ooxml.validate_document(std.bytes.of_str(out_str).view_of()).valid
+}
+
+test "rejects barrier-crossing, ambiguous, stale, invalid range and overlapping edits" {
+    let xml = std.bytes.of_str(sample_doc_xml())
+
+    // Barrier crossing: spans Zotero complex field in paragraph 3.
+    let err_barrier: Result<docx_mcp.ooxml.PatchResult, docx_mcp.ooxml.OoxmlError> = try {
+        docx_mcp.ooxml.suggest_changes(xml.view_of(), "Ed", "2026-12-27T22:00:00Z", [
+            docx_mcp.ooxml.ChangeRequest { paragraph_index: 3, before: "Claim (Smith, 2024)", after: "Claim" },
+        ])?
+    }
+    assert err_barrier is .Err(e) && e.code == "barrier_crossing"
+
+    // Ambiguous match in paragraph 5 ("dup" appears twice).
+    let err_amb: Result<docx_mcp.ooxml.PatchResult, docx_mcp.ooxml.OoxmlError> = try {
+        docx_mcp.ooxml.suggest_changes(xml.view_of(), "Ed", "2026-12-27T22:00:00Z", [
+            docx_mcp.ooxml.ChangeRequest { paragraph_index: 5, before: "dup", after: "one" },
+        ])?
+    }
+    assert err_amb is .Err(e) && e.code == "ambiguous_match"
+
+    // Stale / not found.
+    let err_stale: Result<docx_mcp.ooxml.PatchResult, docx_mcp.ooxml.OoxmlError> = try {
+        docx_mcp.ooxml.suggest_changes(xml.view_of(), "Ed", "2026-12-27T22:00:00Z", [
+            docx_mcp.ooxml.ChangeRequest { paragraph_index: 1, before: "nonexistent text", after: "new" },
+        ])?
+    }
+    assert err_stale is .Err(e) && e.code == "not_found"
+
+    // Forbidden control char.
+    let err_ctrl: Result<docx_mcp.ooxml.PatchResult, docx_mcp.ooxml.OoxmlError> = try {
+        docx_mcp.ooxml.suggest_changes(xml.view_of(), "Ed", "2026-12-27T22:00:00Z", [
+            docx_mcp.ooxml.ChangeRequest { paragraph_index: 1, before: "method", after: "line1\nline2" },
+        ])?
+    }
+    assert err_ctrl is .Err(e) && e.code == "forbidden_control_char"
+
+    // Overlapping batch edits in same run.
+    let err_overlap: Result<docx_mcp.ooxml.PatchResult, docx_mcp.ooxml.OoxmlError> = try {
+        docx_mcp.ooxml.suggest_changes(xml.view_of(), "Ed", "2026-12-27T22:00:00Z", [
+            docx_mcp.ooxml.ChangeRequest { paragraph_index: 1, before: "method", after: "approach" },
+            docx_mcp.ooxml.ChangeRequest { paragraph_index: 1, before: "the method used", after: "x" },
+        ])?
+    }
+    assert err_overlap is .Err(e) && e.code == "overlapping_changes"
+}
+
+test "validate_document flags broken REF target and unbalanced fldChar" {
+    let broken_ref = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:fldSimple w:instr=" REF MissingBm "><w:r><w:t>?</w:t></w:r></w:fldSimple></w:p></w:body></w:document>"#
+    let r1 = docx_mcp.ooxml.validate_document(std.bytes.of_str(broken_ref).view_of())
+    assert !r1.valid
+    assert r1.errors.len() >= 1
+
+    let unclosed = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p></w:body></w:document>"#
+    let r2 = docx_mcp.ooxml.validate_document(std.bytes.of_str(unclosed).view_of())
+    assert !r2.valid
+    assert r2.errors.len() >= 1
+}
+
+test "cross-paragraph complex field is tracked and protected" {
+    let xml_str = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t xml:space="preserve">Start </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_BIBL {} CSL_BIBLIOGRAPHY </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Ref 1</w:t></w:r></w:p><w:p><w:r><w:t>Ref 2</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t xml:space="preserve"> Done.</w:t></w:r></w:p></w:body></w:document>"#
+    let xml = std.bytes.of_str(xml_str)
+    let out = docx_mcp.ooxml.outline(xml.view_of())?
+    assert out.zotero_fields.len() == 1
+    assert out.zotero_fields[0].kind == "ZOTERO_BIBL"
+    assert out.zotero_fields[0].start_paragraph == 0
+    assert out.zotero_fields[0].end_paragraph == 1
+    let rd = docx_mcp.ooxml.read_paragraphs(xml.view_of(), 0, 1)?
+    assert rd.paragraphs[0].text == "Start ⟦FIELD:ZOTERO_BIBL⟧"
+    assert rd.paragraphs[1].text == "⟦FIELD:ZOTERO_BIBL⟧ Done."
+    let err: Result<docx_mcp.ooxml.PatchResult, docx_mcp.ooxml.OoxmlError> = try {
+        docx_mcp.ooxml.suggest_changes(xml.view_of(), "Ed", "2026-12-27T22:00:00Z", [
+            docx_mcp.ooxml.ChangeRequest { paragraph_index: 1, before: "Ref 2", after: "Ref X" },
+        ])?
+    }
+    assert err is .Err(e) && e.code == "barrier_crossing"
+    assert docx_mcp.ooxml.validate_document(xml.view_of()).valid
+}
+
+test "zip round-trip preserves untouched entries verbatim and rejects in-place overwrite" {
+    provide { std.sys.MemFs } {
+        let orig = make_docx_bytes(sample_doc_xml())?
+        std.sys.Fs.write("/in.docx", orig)?
+        let before_arch = zip.Archive.from_bytes(orig.view_of())?
+        let res = docx_mcp.docx_io.patch_docx_file(
+            "/in.docx",
+            "/out.docx",
+            "Author",
+            "2026-12-27T22:00:00Z",
+            [docx_mcp.ooxml.ChangeRequest { paragraph_index: 1, before: "method", after: "approach" }],
+        )?
+        assert res.applied_count == 1
+        assert res.untouched_entries == 3
+
+        let after_bytes = std.sys.Fs.read("/out.docx")?
+        let v = docx_mcp.docx_io.validate_docx_bytes(after_bytes.view_of())
+        assert v.valid
+        assert v.entry_count == 4
+
+        let after_arch = zip.Archive.from_bytes(after_bytes.view_of())?
+        let opts = zip.Options.default()
+        assert after_arch.bytes("[Content_Types].xml", opts)? == before_arch.bytes("[Content_Types].xml", opts)?
+        assert after_arch.bytes("_rels/.rels", opts)? == before_arch.bytes("_rels/.rels", opts)?
+        assert after_arch.bytes("word/styles.xml", opts)? == before_arch.bytes("word/styles.xml", opts)?
+
+        // Reject in-place overwrite (including non-normalized alias).
+        let ow: Result<docx_mcp.docx_io.SuggestWriteResult, docx_mcp.docx_io.IoError> = try {
+            docx_mcp.docx_io.patch_docx_file(
+                "/in.docx",
+                "/./in.docx",
+                "Author",
+                "2026-12-27T22:00:00Z",
+                [docx_mcp.ooxml.ChangeRequest { paragraph_index: 1, before: "method", after: "approach" }],
+            )?
+        }
+        assert ow is .Err(e) && e.code == "overwrite_refused"
+
+        // Reject overwriting an already-existing distinct output_path.
+        let ow_existing: Result<docx_mcp.docx_io.SuggestWriteResult, docx_mcp.docx_io.IoError> = try {
+            docx_mcp.docx_io.patch_docx_file(
+                "/in.docx",
+                "/out.docx",
+                "Author",
+                "2026-12-27T22:00:00Z",
+                [docx_mcp.ooxml.ChangeRequest { paragraph_index: 1, before: "method", after: "approach" }],
+            )?
+        }
+        assert ow_existing is .Err(e) && e.code == "overwrite_refused"
+    }
+}
+
+test "lastRenderedPageBreak is transparent and non-plain runs emit visible text with markers" {
+    let xml_str = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t xml:space="preserve">Page </w:t><w:lastRenderedPageBreak/><w:t xml:space="preserve">break text here.</w:t></w:r></w:p><w:p><w:r><w:t xml:space="preserve">Lead</w:t><w:tab/><w:t xml:space="preserve">mid</w:t><w:br/><w:t xml:space="preserve">tail</w:t><w:footnoteReference w:id="3"/></w:r></w:p></w:body></w:document>"#
+    let xml = std.bytes.of_str(xml_str)
+    let rd = docx_mcp.ooxml.read_paragraphs(xml.view_of(), 0, 1)?
+    assert rd.paragraphs[0].text == "Page break text here."
+    assert rd.paragraphs[1].text == "Lead⟦TAB⟧mid⟦BR⟧tail⟦FN:3⟧"
+
+    // Paragraph with lastRenderedPageBreak remains editable!
+    let patched = docx_mcp.ooxml.suggest_changes(xml.view_of(), "Ed", "2026-12-27T22:00:00Z", [
+        docx_mcp.ooxml.ChangeRequest { paragraph_index: 0, before: "break text", after: "boundary words" },
+    ])?
+    let out_str = std.text.from_utf8(patched.xml_bytes)?
+    assert out_str.contains("<w:delText xml:space=\"preserve\">break text</w:delText>")
+    assert out_str.contains("<w:t xml:space=\"preserve\">boundary words</w:t>")
+    assert docx_mcp.ooxml.validate_document(std.bytes.of_str(out_str).view_of()).valid
+
+    // Non-plain run with tab/br/fn stays non-editable.
+    let err: Result<docx_mcp.ooxml.PatchResult, docx_mcp.ooxml.OoxmlError> = try {
+        docx_mcp.ooxml.suggest_changes(xml.view_of(), "Ed", "2026-12-27T22:00:00Z", [
+            docx_mcp.ooxml.ChangeRequest { paragraph_index: 1, before: "mid", after: "center" },
+        ])?
+    }
+    assert err is .Err(e) && e.code == "barrier_crossing"
+}
+
+test "hyperlink, inline sdt, and w:ins/w:moveTo expose readable text wrapped in markers" {
+    let xml_str = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t xml:space="preserve">See </w:t></w:r><w:hyperlink r:id="rId1" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:r><w:t>example site</w:t></w:r></w:hyperlink><w:r><w:t xml:space="preserve"> and </w:t></w:r><w:ins w:id="10" w:author="Alice" w:date="2026-01-01T00:00:00Z"><w:r><w:t>added words</w:t></w:r></w:ins><w:r><w:t xml:space="preserve"> plus </w:t></w:r><w:sdt><w:sdtPr><w:alias w:val="Field"/></w:sdtPr><w:sdtContent><w:r><w:t>sdt text</w:t></w:r></w:sdtContent></w:sdt><w:r><w:t>.</w:t></w:r></w:p></w:body></w:document>"#
+    let xml = std.bytes.of_str(xml_str)
+    let rd = docx_mcp.ooxml.read_paragraphs(xml.view_of(), 0, 0)?
+    assert rd.paragraphs[0].text == "See ⟦LINK⟧example site⟦/LINK⟧ and ⟦REV:ins:10⟧added words⟦/REV⟧ plus ⟦SDT⟧sdt text⟦/SDT⟧."
+
+    // Editing inside hyperlink/ins/sdt must still be rejected.
+    let err: Result<docx_mcp.ooxml.PatchResult, docx_mcp.ooxml.OoxmlError> = try {
+        docx_mcp.ooxml.suggest_changes(xml.view_of(), "Ed", "2026-12-27T22:00:00Z", [
+            docx_mcp.ooxml.ChangeRequest { paragraph_index: 0, before: "example site", after: "other" },
+        ])?
+    }
+    assert err is .Err(e) && e.code == "barrier_crossing"
+}
+
+test "w:rPrChange run is a protected barrier: readable, refused for editing, preserved verbatim" {
+    let rpr_change_run = r#"<w:r><w:rPr><w:b/><w:rPrChange w:id="50" w:author="Old" w:date="2025-01-01T00:00:00Z"><w:rPr><w:i/></w:rPr></w:rPrChange></w:rPr><w:t xml:space="preserve">Keep old keep</w:t></w:r>"#
+    let xml_str = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t xml:space="preserve">Edit me </w:t></w:r><w:r><w:rPr><w:b/><w:rPrChange w:id="50" w:author="Old" w:date="2025-01-01T00:00:00Z"><w:rPr><w:i/></w:rPr></w:rPrChange></w:rPr><w:t xml:space="preserve">Keep old keep</w:t></w:r></w:p></w:body></w:document>"#
+    let xml = std.bytes.of_str(xml_str)
+
+    // Readable in docx_read.
+    let rd = docx_mcp.ooxml.read_paragraphs(xml.view_of(), 0, 0)?
+    assert rd.paragraphs[0].text == "Edit me Keep old keep"
+
+    // Editing inside the rPrChange run is refused.
+    let err: Result<docx_mcp.ooxml.PatchResult, docx_mcp.ooxml.OoxmlError> = try {
+        docx_mcp.ooxml.suggest_changes(xml.view_of(), "Ed", "2026-12-27T22:00:00Z", [
+            docx_mcp.ooxml.ChangeRequest { paragraph_index: 0, before: "old", after: "new" },
+        ])?
+    }
+    assert err is .Err(e) && e.code == "barrier_crossing"
+
+    // Editing a neighbouring plain run keeps the rPrChange run byte-for-byte.
+    let patched = docx_mcp.ooxml.suggest_changes(xml.view_of(), "Ed", "2026-12-27T22:00:00Z", [
+        docx_mcp.ooxml.ChangeRequest { paragraph_index: 0, before: "me", after: "you" },
+    ])?
+    let out_str = std.text.from_utf8(patched.xml_bytes)?
+    assert out_str.contains(rpr_change_run)
+    assert patched.meta.revision_ids[0] == 51
+    assert patched.meta.revision_ids[1] == 52
+    let v = docx_mcp.ooxml.validate_document(std.bytes.of_str(out_str).view_of())
+    assert v.valid
+}
+
+test "extract_ref_target never traps on multibyte UTF-8 near the REF prefix" {
+    assert docx_mcp.ooxml.extract_ref_target("abcé").is_none()
+    assert docx_mcp.ooxml.extract_ref_target("éabc").is_none()
+    assert docx_mcp.ooxml.extract_ref_target("REFé").is_none()
+    assert docx_mcp.ooxml.extract_ref_target("REF é") == .Some("é")
+    assert docx_mcp.ooxml.extract_ref_target(" ref\tMethods \\h ") == .Some("Methods")
+    assert docx_mcp.ooxml.extract_ref_target("REF \"Kapitel Über\" \\h") == .Some("Kapitel Über")
+
+    // A complex field whose instruction is `abcé` must parse and validate without trapping.
+    let xml_str = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText>abcé</w:instrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p><w:p><w:fldSimple w:instr="abcé"><w:r><w:t>x</w:t></w:r></w:fldSimple></w:p></w:body></w:document>"#
+    let v = docx_mcp.ooxml.validate_document(std.bytes.of_str(xml_str).view_of())
+    assert v.valid
+    assert v.field_count == 2
+}
+
+test "huge w:id yields structured id_overflow and leading-zero ids collide" {
+    let huge = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:bookmarkStart w:id="18446744073709551615" w:name="bm"/><w:r><w:t xml:space="preserve">Some text here.</w:t></w:r><w:bookmarkEnd w:id="18446744073709551615"/></w:p></w:body></w:document>"#
+    let e_huge: Result<docx_mcp.ooxml.PatchResult, docx_mcp.ooxml.OoxmlError> = try {
+        docx_mcp.ooxml.suggest_changes(std.bytes.of_str(huge).view_of(), "Ed", "2026-12-27T22:00:00Z", [
+            docx_mcp.ooxml.ChangeRequest { paragraph_index: 0, before: "text", after: "words" },
+        ])?
+    }
+    assert e_huge is .Err(e) && e.code == "id_overflow"
+
+    // Beyond u64 range entirely: still a structured error, never a trap.
+    let beyond = huge.replace("18446744073709551615", "99999999999999999999999")
+    let e_beyond: Result<docx_mcp.ooxml.PatchResult, docx_mcp.ooxml.OoxmlError> = try {
+        docx_mcp.ooxml.suggest_changes(std.bytes.of_str(beyond).view_of(), "Ed", "2026-12-27T22:00:00Z", [
+            docx_mcp.ooxml.ChangeRequest { paragraph_index: 0, before: "text", after: "words" },
+        ])?
+    }
+    assert e_beyond is .Err(e) && e.code == "id_overflow"
+
+    // Exactly at the ceiling minus one: a pure deletion (1 id) fits, a replacement (2 ids) does not.
+    let near = huge.replace("18446744073709551615", "2147483646")
+    let ok_del = docx_mcp.ooxml.suggest_changes(std.bytes.of_str(near).view_of(), "Ed", "2026-12-27T22:00:00Z", [
+        docx_mcp.ooxml.ChangeRequest { paragraph_index: 0, before: " here", after: "" },
+    ])?
+    assert ok_del.meta.revision_ids[0] == 2147483647
+    let e_near: Result<docx_mcp.ooxml.PatchResult, docx_mcp.ooxml.OoxmlError> = try {
+        docx_mcp.ooxml.suggest_changes(std.bytes.of_str(near).view_of(), "Ed", "2026-12-27T22:00:00Z", [
+            docx_mcp.ooxml.ChangeRequest { paragraph_index: 0, before: "text", after: "words" },
+        ])?
+    }
+    assert e_near is .Err(e) && e.code == "id_overflow"
+
+    // "01" and "1" denote the same revision id and must collide.
+    let dup = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:ins w:id="01" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:t>a</w:t></w:r></w:ins><w:ins w:id="1" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:t>b</w:t></w:r></w:ins><w:r><w:t xml:space="preserve"> plain text</w:t></w:r></w:p></w:body></w:document>"#
+    let v = docx_mcp.ooxml.validate_document(std.bytes.of_str(dup).view_of())
+    assert !v.valid
+    let e_dup: Result<docx_mcp.ooxml.PatchResult, docx_mcp.ooxml.OoxmlError> = try {
+        docx_mcp.ooxml.suggest_changes(std.bytes.of_str(dup).view_of(), "Ed", "2026-12-27T22:00:00Z", [
+            docx_mcp.ooxml.ChangeRequest { paragraph_index: 0, before: "plain", after: "simple" },
+        ])?
+    }
+    assert e_dup is .Err(e) && e.code == "invalid_document"
+
+    // Bookmark pairing compares canonical ids too ("007" pairs with "7").
+    let paired = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:bookmarkStart w:id="007" w:name="bm"/><w:r><w:t>x</w:t></w:r><w:bookmarkEnd w:id="7"/></w:p></w:body></w:document>"#
+    assert docx_mcp.ooxml.validate_document(std.bytes.of_str(paired).view_of()).valid
+}
+
+test "WordprocessingML namespace aliases and missing xmlns:w are rejected before editing" {
+    // Aliased prefix: x:bookmarkStart / x:fldChar would otherwise bypass Zotero protection.
+    let aliased = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:x="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><x:bookmarkStart x:id="1" x:name="ZOTERO_BREF_x"/><w:r><w:t>(Doe, 2024)</w:t></w:r><x:bookmarkEnd x:id="1"/></w:p></w:body></w:document>"#
+    let e_alias: Result<docx_mcp.ooxml.PatchResult, docx_mcp.ooxml.OoxmlError> = try {
+        docx_mcp.ooxml.suggest_changes(std.bytes.of_str(aliased).view_of(), "Ed", "2026-12-27T22:00:00Z", [
+            docx_mcp.ooxml.ChangeRequest { paragraph_index: 0, before: "Doe", after: "Roe" },
+        ])?
+    }
+    assert e_alias is .Err(e) && e.code == "unsupported_namespace"
+    assert !docx_mcp.ooxml.validate_document(std.bytes.of_str(aliased).view_of()).valid
+
+    // Alias declared on a nested element.
+    let nested = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p xmlns:x="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:r><x:fldChar x:fldCharType="begin"/></w:r><w:r><w:t>text</w:t></w:r></w:p></w:body></w:document>"#
+    let e_nested: Result<docx_mcp.ooxml.PatchResult, docx_mcp.ooxml.OoxmlError> = try {
+        docx_mcp.ooxml.suggest_changes(std.bytes.of_str(nested).view_of(), "Ed", "2026-12-27T22:00:00Z", [
+            docx_mcp.ooxml.ChangeRequest { paragraph_index: 0, before: "text", after: "words" },
+        ])?
+    }
+    assert e_nested is .Err(e) && e.code == "unsupported_namespace"
+
+    // Default namespace bound to WordprocessingML.
+    let default_ns = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r xmlns="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:t>text</w:t></w:r></w:p></w:body></w:document>"#
+    let e_default: Result<docx_mcp.ooxml.PatchResult, docx_mcp.ooxml.OoxmlError> = try {
+        docx_mcp.ooxml.suggest_changes(std.bytes.of_str(default_ns).view_of(), "Ed", "2026-12-27T22:00:00Z", [
+            docx_mcp.ooxml.ChangeRequest { paragraph_index: 0, before: "text", after: "words" },
+        ])?
+    }
+    assert e_default is .Err(e) && e.code == "unsupported_namespace"
+
+    // Prefix w rebound to a different namespace.
+    let rebound = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p xmlns:w="urn:other"><w:r><w:t>text</w:t></w:r></w:p></w:body></w:document>"#
+    assert !docx_mcp.ooxml.validate_document(std.bytes.of_str(rebound).view_of()).valid
+
+    // <w:document> without the xmlns:w binding.
+    let unbound = r#"<?xml version="1.0"?><w:document><w:body><w:p><w:r><w:t>text</w:t></w:r></w:p></w:body></w:document>"#
+    let rep = docx_mcp.ooxml.validate_document(std.bytes.of_str(unbound).view_of())
+    assert !rep.valid
+    let e_unbound: Result<docx_mcp.ooxml.PatchResult, docx_mcp.ooxml.OoxmlError> = try {
+        docx_mcp.ooxml.suggest_changes(std.bytes.of_str(unbound).view_of(), "Ed", "2026-12-27T22:00:00Z", [
+            docx_mcp.ooxml.ChangeRequest { paragraph_index: 0, before: "text", after: "words" },
+        ])?
+    }
+    assert e_unbound is .Err(e) && e.code == "unsupported_namespace"
+}
+
+test "CDATA text is preserved literally and plain text entities are decoded once" {
+    let xml_str = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t><![CDATA[A &amp; B]]></w:t></w:r></w:p><w:p><w:r><w:t>C &amp;amp; D &lt;x&gt;</w:t></w:r></w:p></w:body></w:document>"#
+    let xml = std.bytes.of_str(xml_str)
+    let rd = docx_mcp.ooxml.read_paragraphs(xml.view_of(), 0, 1)?
+    assert rd.paragraphs[0].text == "A &amp; B"
+    assert rd.paragraphs[1].text == "C &amp; D <x>"
+
+    // Editing next to CDATA content re-escapes the literal text so it round-trips unchanged.
+    let patched = docx_mcp.ooxml.suggest_changes(xml.view_of(), "Ed", "2026-12-27T22:00:00Z", [
+        docx_mcp.ooxml.ChangeRequest { paragraph_index: 0, before: "B", after: "C" },
+    ])?
+    let out = std.bytes.of_str(std.text.from_utf8(patched.xml_bytes)?)
+    let rd2 = docx_mcp.ooxml.read_paragraphs(out.view_of(), 0, 0)?
+    assert rd2.paragraphs[0].text == "A &amp; ⟦REV:del:1⟧⟦REV:ins:2⟧C⟦/REV⟧"
+}
+
+test "validation gate rejects malformed input before patching" {
+    // Mismatched tags (well-formedness error the tolerant scanner records as tag error).
+    let mismatched = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Some text</w:t></w:r></w:body></w:p></w:document>"#
+    let e_tag: Result<docx_mcp.ooxml.PatchResult, docx_mcp.ooxml.OoxmlError> = try {
+        docx_mcp.ooxml.suggest_changes(std.bytes.of_str(mismatched).view_of(), "Ed", "2026-12-27T22:00:00Z", [
+            docx_mcp.ooxml.ChangeRequest { paragraph_index: 0, before: "Some", after: "Any" },
+        ])?
+    }
+    assert e_tag is .Err(e) && (e.code == "invalid_document" || e.code == "malformed_xml")
+
+    // Unbalanced complex field.
+    let unbalanced = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t xml:space="preserve">Some text </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p></w:body></w:document>"#
+    let e_fld: Result<docx_mcp.ooxml.PatchResult, docx_mcp.ooxml.OoxmlError> = try {
+        docx_mcp.ooxml.suggest_changes(std.bytes.of_str(unbalanced).view_of(), "Ed", "2026-12-27T22:00:00Z", [
+            docx_mcp.ooxml.ChangeRequest { paragraph_index: 0, before: "Some", after: "Any" },
+        ])?
+    }
+    assert e_fld is .Err(e) && e.code == "invalid_document"
+
+    // Duplicate revision ids.
+    let dup_ids = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:ins w:id="3" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:t>a</w:t></w:r></w:ins><w:del w:id="3" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:delText>b</w:delText></w:r></w:del><w:r><w:t xml:space="preserve"> Some text</w:t></w:r></w:p></w:body></w:document>"#
+    let e_id: Result<docx_mcp.ooxml.PatchResult, docx_mcp.ooxml.OoxmlError> = try {
+        docx_mcp.ooxml.suggest_changes(std.bytes.of_str(dup_ids).view_of(), "Ed", "2026-12-27T22:00:00Z", [
+            docx_mcp.ooxml.ChangeRequest { paragraph_index: 0, before: "Some", after: "Any" },
+        ])?
+    }
+    assert e_id is .Err(e) && e.code == "invalid_document"
+
+    // patch_docx_file never writes an output for invalid input, and refuses corrupt entries.
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/bad.docx", make_docx_bytes(unbalanced)?)?
+        let e_io: Result<docx_mcp.docx_io.SuggestWriteResult, docx_mcp.docx_io.IoError> = try {
+            docx_mcp.docx_io.patch_docx_file("/bad.docx", "/bad-out.docx", "Ed", "2026-12-27T22:00:00Z", [
+                docx_mcp.ooxml.ChangeRequest { paragraph_index: 0, before: "Some", after: "Any" },
+            ])?
+        }
+        assert e_io is .Err(e) && e.code == "invalid_document"
+        assert !std.sys.Fs.exists("/bad-out.docx")?
+
+        // Corrupt one stored (uncompressed) untouched entry's payload so its CRC-32 no longer matches.
+        let z = zip.Archive.new()
+        z.put("[Content_Types].xml", std.bytes.of_str("<Types/>").view_of(), .Stored)?
+        z.put("_rels/.rels", std.bytes.of_str(r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#).view_of(), .Stored)?
+        z.put("word/styles.xml", std.bytes.of_str("ZZZZZZZZZZZZZZZZ").view_of(), .Stored)?
+        z.put("word/document.xml", std.bytes.of_str(sample_doc_xml()).view_of(), .Deflated)?
+        let raw = zip.Archive.to_bytes(z)
+        let corrupt: Vec<u8> = []
+        let replaced: bool = false
+        let zi: u64 = 0
+        while zi < raw.len() {
+            if !replaced && zi + 16 <= raw.len() && raw[zi] == 'Z' && raw[zi + 15] == 'Z' {
+                corrupt.push('Y')
+                replaced = true
+            } else {
+                corrupt.push(raw[zi])
+            }
+            zi += 1
+        }
+        assert replaced
+        std.sys.Fs.write("/corrupt.docx", corrupt)?
+        let e_crc: Result<docx_mcp.docx_io.SuggestWriteResult, docx_mcp.docx_io.IoError> = try {
+            docx_mcp.docx_io.patch_docx_file("/corrupt.docx", "/corrupt-out.docx", "Ed", "2026-12-27T22:00:00Z", [
+                docx_mcp.ooxml.ChangeRequest { paragraph_index: 1, before: "method", after: "approach" },
+            ])?
+        }
+        assert e_crc is .Err(e) && e.code == "invalid_zip"
+        assert !std.sys.Fs.exists("/corrupt-out.docx")?
+
+        // Corrupt styles.xml must not break docx_outline input loading.
+        let (doc_bytes, styles_bytes) = docx_mcp.docx_io.read_document_and_styles("/corrupt.docx")?
+        assert doc_bytes.len() > 0
+        assert styles_bytes.len() == 0
+    }
+}
+
+test "ZOTERO_BREF bookmark is tracked as a cross-paragraph barrier and zotero field" {
+    let xml_str = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t xml:space="preserve">Intro </w:t></w:r><w:bookmarkStart w:id="7" w:name="ZOTERO_BREF_abc123"/><w:r><w:t>(Doe, 2024)</w:t></w:r></w:p><w:p><w:r><w:t>cont</w:t></w:r><w:bookmarkEnd w:id="7"/><w:r><w:t xml:space="preserve"> after.</w:t></w:r></w:p></w:body></w:document>"#
+    let xml = std.bytes.of_str(xml_str)
+    let out = docx_mcp.ooxml.outline(xml.view_of())?
+    assert out.zotero_fields.len() == 1
+    assert out.zotero_fields[0].kind == "ZOTERO_BREF"
+    assert out.zotero_fields[0].start_paragraph == 0
+    assert out.zotero_fields[0].end_paragraph == 1
+    let rd = docx_mcp.ooxml.read_paragraphs(xml.view_of(), 0, 1)?
+    assert rd.paragraphs[0].text == "Intro ⟦FIELD:ZOTERO_BREF⟧"
+    assert rd.paragraphs[1].text == "⟦FIELD:ZOTERO_BREF⟧ after."
+    let err: Result<docx_mcp.ooxml.PatchResult, docx_mcp.ooxml.OoxmlError> = try {
+        docx_mcp.ooxml.suggest_changes(xml.view_of(), "Ed", "2026-12-27T22:00:00Z", [
+            docx_mcp.ooxml.ChangeRequest { paragraph_index: 0, before: "Doe", after: "Roe" },
+        ])?
+    }
+    assert err is .Err(e) && e.code == "barrier_crossing"
+    assert docx_mcp.ooxml.validate_document(xml.view_of()).valid
+}
+
+test "two non-overlapping edits inside a single w:r succeed and produce valid XML" {
+    let xml_str = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t xml:space="preserve">Alpha beta gamma delta.</w:t></w:r></w:p></w:body></w:document>"#
+    let xml = std.bytes.of_str(xml_str)
+    let patched = docx_mcp.ooxml.suggest_changes(xml.view_of(), "Ed", "2026-12-27T22:00:00Z", [
+        docx_mcp.ooxml.ChangeRequest { paragraph_index: 0, before: "gamma", after: "GAMMA" },
+        docx_mcp.ooxml.ChangeRequest { paragraph_index: 0, before: "Alpha", after: "ALPHA" },
+    ])?
+    let out_str = std.text.from_utf8(patched.xml_bytes)?
+    assert patched.meta.applied_count == 2
+    assert patched.meta.revision_ids.len() == 4
+    assert out_str.contains("<w:delText xml:space=\"preserve\">Alpha</w:delText>")
+    assert out_str.contains("<w:t xml:space=\"preserve\">ALPHA</w:t>")
+    assert out_str.contains("<w:t xml:space=\"preserve\"> beta </w:t>")
+    assert out_str.contains("<w:delText xml:space=\"preserve\">gamma</w:delText>")
+    assert out_str.contains("<w:t xml:space=\"preserve\">GAMMA</w:t>")
+    assert out_str.contains("<w:t xml:space=\"preserve\"> delta.</w:t>")
+    let v = docx_mcp.ooxml.validate_document(std.bytes.of_str(out_str).view_of())
+    assert v.valid
+}
+
+test "rejects XML 1.0 illegal control characters and reserved placeholder markers" {
+    let xml = std.bytes.of_str(sample_doc_xml())
+
+    let e_vt: Result<docx_mcp.ooxml.PatchResult, docx_mcp.ooxml.OoxmlError> = try {
+        docx_mcp.ooxml.suggest_changes(xml.view_of(), "Ed", "2026-12-27T22:00:00Z", [
+            docx_mcp.ooxml.ChangeRequest { paragraph_index: 1, before: "method", after: "bad\u{000B}char" },
+        ])?
+    }
+    assert e_vt is .Err(e) && e.code == "forbidden_control_char"
+
+    let e_fffe: Result<docx_mcp.ooxml.PatchResult, docx_mcp.ooxml.OoxmlError> = try {
+        docx_mcp.ooxml.suggest_changes(xml.view_of(), "Ed", "2026-12-27T22:00:00Z", [
+            docx_mcp.ooxml.ChangeRequest { paragraph_index: 1, before: "method", after: "bad\u{FFFE}char" },
+        ])?
+    }
+    assert e_fffe is .Err(e) && e.code == "forbidden_control_char"
+
+    let e_marker: Result<docx_mcp.ooxml.PatchResult, docx_mcp.ooxml.OoxmlError> = try {
+        docx_mcp.ooxml.suggest_changes(xml.view_of(), "Ed", "2026-12-27T22:00:00Z", [
+            docx_mcp.ooxml.ChangeRequest { paragraph_index: 1, before: "method", after: "⟦FIELD:ZOTERO_ITEM⟧" },
+        ])?
+    }
+    assert e_marker is .Err(e) && e.code == "reserved_marker"
+}
+
+test "pPrChange does not overwrite paragraph style and German/basedOn headings are detected" {
+    let xml_str = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:pPr><w:pStyle w:val="berschrift1"/><w:pPrChange w:id="1" w:author="Old" w:date="2025-01-01T00:00:00Z"><w:pPr><w:pStyle w:val="Normal"/></w:pPr></w:pPrChange></w:pPr><w:r><w:t>Einleitung</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val="CustomH1"/></w:pPr><w:r><w:t>Theorie</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val="Titel"/></w:pPr><w:r><w:t>Haupttitel</w:t></w:r></w:p></w:body></w:document>"#
+    let styles_str = r#"<?xml version="1.0"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:styleId="berschrift1"><w:name w:val="heading 1"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style><w:style w:type="paragraph" w:styleId="CustomH1"><w:name w:val="Level 1"/><w:basedOn w:val="berschrift1"/></w:style></w:styles>"#
+    let out = docx_mcp.ooxml.outline_with_styles(std.bytes.of_str(xml_str).view_of(), std.bytes.of_str(styles_str).view_of())?
+    assert out.headings.len() == 3
+    assert out.headings[0].style == "berschrift1"
+    assert out.headings[0].level == 1
+    assert out.headings[0].text == "Einleitung"
+    assert out.headings[1].style == "CustomH1"
+    assert out.headings[1].level == 1
+    assert out.headings[1].text == "Theorie"
+    assert out.headings[2].style == "Titel"
+    assert out.headings[2].level == 1
+}
+
+test "scoped w:id uniqueness ignores footnoteReference, mc:Fallback, and cross-class collisions" {
+    let xml_str = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body><w:p><w:bookmarkStart w:id="1" w:name="bm1"/><w:commentRangeStart w:id="1"/><w:r><w:footnoteReference w:id="1"/></w:r><w:r><w:footnoteReference w:id="1"/></w:r><w:customXmlInsRangeStart w:id="5"/><w:customXmlInsRangeEnd w:id="5"/><w:commentRangeEnd w:id="1"/><w:bookmarkEnd w:id="1"/><mc:AlternateContent><mc:Choice Requires="wpg"><w:ins w:id="9" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:t>c</w:t></w:r></w:ins></mc:Choice><mc:Fallback><w:ins w:id="9" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:t>f</w:t></w:r></w:ins></mc:Fallback></mc:AlternateContent></w:p></w:body></w:document>"#
+    let v = docx_mcp.ooxml.validate_document(std.bytes.of_str(xml_str).view_of())
+    assert v.valid
+}
+
+/// Helper: project a single-paragraph document with accepted (`accept = true`) or
+/// rejected (`accept = false`) `w:ins` / `w:del` revisions back to plain text.
+fn project_revisions_text(xml_bytes: [u8], accept: bool) -> str {
+    let scanner = xml.Scanner.new()
+    scanner.push(xml_bytes)
+    scanner.finish()
+    let out = std.bytes.Bytes.new()
+    let ins_d: u64 = 0
+    let del_d: u64 = 0
+    let in_text: bool = false
+    let cur = std.bytes.Bytes.new()
+    while true {
+        let step_res: Result<xml.Step, xml.Error> = try { scanner.next()? }
+        let step = match step_res {
+            .Ok(s) => s,
+            .Err(_) => break,
+        }
+        match step {
+            .Token { token } => match token.kind {
+                .StartTag => {
+                    let q = std.text.from_utf8_lossy(token.qualified(xml_bytes))
+                    if q == "w:ins" { ins_d += 1 }
+                    else if q == "w:del" { del_d += 1 }
+                    else if q == "w:t" || q == "w:delText" {
+                        in_text = true
+                        cur.clear()
+                    }
+                }
+                .EndTag => {
+                    let q = std.text.from_utf8_lossy(token.qualified(xml_bytes))
+                    if q == "w:t" || q == "w:delText" {
+                        let visible = if accept {
+                            del_d == 0 && q == "w:t"
+                        } else {
+                            ins_d == 0 && (q == "w:t" || q == "w:delText")
+                        }
+                        if visible {
+                            out.push_bytes(cur.view_of())
+                        }
+                        cur.clear()
+                        in_text = false
+                    } else if q == "w:ins" && ins_d > 0 {
+                        ins_d -= 1
+                    } else if q == "w:del" && del_d > 0 {
+                        del_d -= 1
+                    }
+                }
+                .Text => {
+                    if in_text {
+                        xml.decode_into(token.content(xml_bytes), mut cur)
+                    }
+                }
+                .Cdata => {
+                    if in_text {
+                        cur.push_bytes(token.content(xml_bytes))
+                    }
+                }
+                .EmptyTag | .Comment | .Pi | .Declaration => ()
+            }
+            .NeedMore | .Eof => break,
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "main document part resolved via _rels/.rels at non-default path word/document2.xml" {
+    provide { std.sys.MemFs } {
+        let z = zip.Archive.new()
+        let ct = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document2.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#
+        let rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="/word/document2.xml"/></Relationships>"#
+        let doc_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="custom/styles2.xml"/></Relationships>"#
+        let styles = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:styleId="CustomTitle"><w:name w:val="Custom"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style></w:styles>"#
+        let doc2 = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:pPr><w:pStyle w:val="CustomTitle"/></w:pPr><w:r><w:t>Non-default part heading</w:t></w:r></w:p><w:p><w:r><w:t xml:space="preserve">Hello non-default world.</w:t></w:r></w:p></w:body></w:document>"#
+        z.put("[Content_Types].xml", std.bytes.of_str(ct).view_of(), .Deflated)?
+        z.put("_rels/.rels", std.bytes.of_str(rels).view_of(), .Deflated)?
+        z.put("word/_rels/document2.xml.rels", std.bytes.of_str(doc_rels).view_of(), .Deflated)?
+        z.put("word/custom/styles2.xml", std.bytes.of_str(styles).view_of(), .Deflated)?
+        z.put("word/document2.xml", std.bytes.of_str(doc2).view_of(), .Deflated)?
+        std.sys.Fs.write("/doc2.docx", zip.Archive.to_bytes(z))?
+
+        let (read_doc, read_styles) = docx_mcp.docx_io.read_document_and_styles("/doc2.docx")?
+        let out = docx_mcp.ooxml.outline_with_styles(read_doc.view_of(), read_styles.view_of())?
+        assert out.headings.len() == 1
+        assert out.headings[0].level == 1
+        assert out.headings[0].text == "Non-default part heading"
+
+        let v_in = docx_mcp.docx_io.validate_docx("/doc2.docx")
+        assert v_in.valid
+        assert v_in.document.paragraph_count == 2
+
+        let res = docx_mcp.docx_io.patch_docx_file(
+            "/doc2.docx",
+            "/doc2-out.docx",
+            "Author",
+            "2026-12-27T22:00:00Z",
+            [docx_mcp.ooxml.ChangeRequest { paragraph_index: 1, before: "non-default", after: "patched" }],
+        )?
+        assert res.applied_count == 1
+        assert res.untouched_entries == 4
+
+        let out_bytes = std.sys.Fs.read("/doc2-out.docx")?
+        let out_arch = zip.Archive.from_bytes(out_bytes.view_of())?
+        assert out_arch.find("word/document2.xml").is_some()
+        assert out_arch.find("word/document.xml").is_none()
+        let v_out = docx_mcp.docx_io.validate_docx_bytes(out_bytes.view_of())
+        assert v_out.valid
+        assert v_out.document.revision_count == 2
+    }
+}
+
+test "missing officeDocument relationship in _rels/.rels fails cleanly" {
+    provide { std.sys.MemFs } {
+        let z = zip.Archive.new()
+        z.put("[Content_Types].xml", std.bytes.of_str("<Types/>").view_of(), .Deflated)?
+        z.put("_rels/.rels", std.bytes.of_str(r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#).view_of(), .Deflated)?
+        z.put("word/document.xml", std.bytes.of_str(sample_doc_xml()).view_of(), .Deflated)?
+        let raw = zip.Archive.to_bytes(z)
+        let v = docx_mcp.docx_io.validate_docx_bytes(raw.view_of())
+        assert !v.valid
+        assert v.errors.len() >= 1
+        std.sys.Fs.write("/norel.docx", raw)?
+        let rd_res: Result<Vec<u8>, docx_mcp.docx_io.IoError> = try { docx_mcp.docx_io.read_document_xml("/norel.docx")? }
+        assert rd_res is .Err(e) && e.code == "missing_document_xml"
+    }
+}
+
+test "OOXML Strict packages and namespaces are rejected with strict_ooxml_unsupported" {
+    provide { std.sys.MemFs } {
+        let z = zip.Archive.new()
+        let ct = r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#
+        let strict_rels = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#
+        z.put("[Content_Types].xml", std.bytes.of_str(ct).view_of(), .Deflated)?
+        z.put("_rels/.rels", std.bytes.of_str(strict_rels).view_of(), .Deflated)?
+        z.put("word/document.xml", std.bytes.of_str(sample_doc_xml()).view_of(), .Deflated)?
+        let raw = zip.Archive.to_bytes(z)
+        std.sys.Fs.write("/strict.docx", raw)?
+
+        let r_read: Result<Vec<u8>, docx_mcp.docx_io.IoError> = try { docx_mcp.docx_io.read_document_xml("/strict.docx")? }
+        assert r_read is .Err(e) && e.code == "strict_ooxml_unsupported"
+
+        let r_patch: Result<docx_mcp.docx_io.SuggestWriteResult, docx_mcp.docx_io.IoError> = try {
+            docx_mcp.docx_io.patch_docx_file("/strict.docx", "/strict-out.docx", "Ed", "2026-12-27T22:00:00Z", [
+                docx_mcp.ooxml.ChangeRequest { paragraph_index: 1, before: "method", after: "approach" },
+            ])?
+        }
+        assert r_patch is .Err(e) && e.code == "strict_ooxml_unsupported"
+
+        let v_zip = docx_mcp.docx_io.validate_docx_bytes(raw.view_of())
+        assert !v_zip.valid
+        assert v_zip.errors.len() >= 1
+        assert v_zip.errors[0].contains("strict_ooxml_unsupported")
+    }
+
+    // Also test OOXML Strict namespace directly inside document XML.
+    let strict_doc = r#"<?xml version="1.0"?><w:document xmlns:w="http://purl.oclc.org/ooxml/wordprocessingml/main"><w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p></w:body></w:document>"#
+    let r_doc: Result<docx_mcp.ooxml.PatchResult, docx_mcp.ooxml.OoxmlError> = try {
+        docx_mcp.ooxml.suggest_changes(std.bytes.of_str(strict_doc).view_of(), "Ed", "2026-12-27T22:00:00Z", [
+            docx_mcp.ooxml.ChangeRequest { paragraph_index: 0, before: "Hello", after: "World" },
+        ])?
+    }
+    assert r_doc is .Err(e) && e.code == "strict_ooxml_unsupported"
+
+    let v_doc = docx_mcp.ooxml.validate_document(std.bytes.of_str(strict_doc).view_of())
+    assert !v_doc.valid
+    assert v_doc.errors.len() >= 1
+    assert v_doc.errors[0].contains("strict_ooxml_unsupported")
+}
+
+test "author exceeding 255 Unicode scalars is rejected with invalid_author" {
+    let xml = std.bytes.of_str(sample_doc_xml())
+    let ok_255 = std.bytes.Bytes.new()
+    let too_long = std.bytes.Bytes.new()
+    for _i in 0..255 {
+        ok_255.push_str("ä")
+        too_long.push_str("ä")
+    }
+    too_long.push_str("ä")
+
+    let ok_res = docx_mcp.ooxml.suggest_changes(xml.view_of(), std.text.from_utf8_lossy(ok_255.view_of()), "2026-12-27T22:00:00Z", [
+        docx_mcp.ooxml.ChangeRequest { paragraph_index: 1, before: "method", after: "approach" },
+    ])?
+    assert ok_res.meta.applied_count == 1
+
+    let bad_res: Result<docx_mcp.ooxml.PatchResult, docx_mcp.ooxml.OoxmlError> = try {
+        docx_mcp.ooxml.suggest_changes(xml.view_of(), std.text.from_utf8_lossy(too_long.view_of()), "2026-12-27T22:00:00Z", [
+            docx_mcp.ooxml.ChangeRequest { paragraph_index: 1, before: "method", after: "approach" },
+        ])?
+    }
+    assert bad_res is .Err(e) && e.code == "invalid_author"
+}
+
+test "MS-OI29500 catches same-type revision nesting, w:t/w:instrText inside w:del, and undeclared mc:Ignorable" {
+    // Same-type nesting: w:ins inside w:ins
+    let nested_ins = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:ins w:id="1" w:author="A" w:date="2026-01-01T00:00:00Z"><w:ins w:id="2" w:author="B" w:date="2026-01-02T00:00:00Z"><w:r><w:t>x</w:t></w:r></w:ins></w:ins></w:p></w:body></w:document>"#
+    let v_ins = docx_mcp.ooxml.validate_document(std.bytes.of_str(nested_ins).view_of())
+    assert !v_ins.valid
+    assert v_ins.errors.len() >= 1
+
+    // Same-type nesting: w:del inside w:del
+    let nested_del = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:del w:id="1" w:author="A" w:date="2026-01-01T00:00:00Z"><w:del w:id="2" w:author="B" w:date="2026-01-02T00:00:00Z"><w:r><w:delText>x</w:delText></w:r></w:del></w:del></w:p></w:body></w:document>"#
+    let v_del = docx_mcp.ooxml.validate_document(std.bytes.of_str(nested_del).view_of())
+    assert !v_del.valid
+    assert v_del.errors.len() >= 1
+
+    // Non-conformant w:t inside w:del
+    let t_in_del = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:del w:id="1" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:t>bad</w:t></w:r></w:del></w:p></w:body></w:document>"#
+    let v_t = docx_mcp.ooxml.validate_document(std.bytes.of_str(t_in_del).view_of())
+    assert !v_t.valid
+    assert v_t.errors.len() >= 1
+
+    // Non-conformant w:instrText inside w:del
+    let instr_in_del = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:del w:id="1" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:del></w:p></w:body></w:document>"#
+    let v_instr = docx_mcp.ooxml.validate_document(std.bytes.of_str(instr_in_del).view_of())
+    assert !v_instr.valid
+    assert v_instr.errors.len() >= 1
+
+    // Mixed nesting (w:ins > w:del with w:delText) is schema-valid
+    let mixed = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:ins w:id="1" w:author="A" w:date="2026-01-01T00:00:00Z"><w:del w:id="2" w:author="B" w:date="2026-01-02T00:00:00Z"><w:r><w:delText>ok</w:delText></w:r></w:del></w:ins></w:p></w:body></w:document>"#
+    assert docx_mcp.ooxml.validate_document(std.bytes.of_str(mixed).view_of()).valid
+
+    // Undeclared mc:Ignorable prefix on root <w:document>
+    let bad_ig = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" mc:Ignorable="w14 w15"><w:body><w:p><w:r><w:t>x</w:t></w:r></w:p></w:body></w:document>"#
+    let v_ig = docx_mcp.ooxml.validate_document(std.bytes.of_str(bad_ig).view_of())
+    assert !v_ig.valid
+    assert v_ig.errors.len() >= 1
+}
+
+test "w:delInstrText is captured for deleted fields and w:customXml is blocked from editing" {
+    let del_field = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:del w:id="1" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:delInstrText xml:space="preserve"> ADDIN ZOTERO_ITEM CSL_CITATION {"citationItems":[{"id":"d1"}]} </w:delInstrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:delText>(Deleted, 2020)</w:delText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:del></w:p></w:body></w:document>"#
+    let xml_df = std.bytes.of_str(del_field)
+    let out = docx_mcp.ooxml.outline(xml_df.view_of())?
+    assert out.zotero_fields.len() == 1
+    assert out.zotero_fields[0].kind == "ZOTERO_ITEM"
+    assert docx_mcp.ooxml.validate_document(xml_df.view_of()).valid
+
+    let custom_xml = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t xml:space="preserve">Before </w:t></w:r><w:customXml w:element="tag"><w:r><w:t>Protected</w:t></w:r></w:customXml><w:r><w:t xml:space="preserve"> after.</w:t></w:r></w:p></w:body></w:document>"#
+    let xml_cx = std.bytes.of_str(custom_xml)
+    let err_cx: Result<docx_mcp.ooxml.PatchResult, docx_mcp.ooxml.OoxmlError> = try {
+        docx_mcp.ooxml.suggest_changes(xml_cx.view_of(), "Ed", "2026-12-27T22:00:00Z", [
+            docx_mcp.ooxml.ChangeRequest { paragraph_index: 0, before: "Protected", after: "Changed" },
+        ])?
+    }
+    assert err_cx is .Err(e) && e.code == "barrier_crossing"
+
+    // Neighbouring plain text remains editable and preserves w:customXml verbatim.
+    let patched = docx_mcp.ooxml.suggest_changes(xml_cx.view_of(), "Ed", "2026-12-27T22:00:00Z", [
+        docx_mcp.ooxml.ChangeRequest { paragraph_index: 0, before: "after", after: "later" },
+    ])?
+    let out_str = std.text.from_utf8(patched.xml_bytes)?
+    assert out_str.contains(r#"<w:customXml w:element="tag"><w:r><w:t>Protected</w:t></w:r></w:customXml>"#)
+    assert docx_mcp.ooxml.validate_document(std.bytes.of_str(out_str).view_of()).valid
+}
+
+test "accept and reject round-trip restores original text and yields requested text" {
+    let orig_xml = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t xml:space="preserve">The </w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>quick brown</w:t></w:r><w:r><w:t xml:space="preserve"> fox jumps over the lazy dog.</w:t></w:r></w:p></w:body></w:document>"#
+    let orig_bytes = std.bytes.of_str(orig_xml)
+    let orig_text = "The quick brown fox jumps over the lazy dog."
+    let expected_accepted = "The swift red fox leaps over the sleepy cat."
+
+    let patched = docx_mcp.ooxml.suggest_changes(orig_bytes.view_of(), "Ed", "2026-12-27T22:00:00Z", [
+        docx_mcp.ooxml.ChangeRequest { paragraph_index: 0, before: "quick brown", after: "swift red" },
+        docx_mcp.ooxml.ChangeRequest { paragraph_index: 0, before: "jumps", after: "leaps" },
+        docx_mcp.ooxml.ChangeRequest { paragraph_index: 0, before: "lazy dog", after: "sleepy cat" },
+    ])?
+    assert project_revisions_text(patched.xml_bytes.view_of(), false) == orig_text
+    assert project_revisions_text(patched.xml_bytes.view_of(), true) == expected_accepted
+    assert docx_mcp.ooxml.validate_document(patched.xml_bytes.view_of()).valid
+}
+
+test "customXml flushes pending_runs and emits barrier marker preventing AB merge" {
+    let raw = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>A</w:t></w:r><w:customXml w:element="tag">Protected</w:customXml><w:r><w:t>B</w:t></w:r></w:p></w:body></w:document>"#
+    let xml = std.bytes.of_str(raw)
+    let page = docx_mcp.ooxml.read_paragraphs(xml.view_of(), 0, 10)?
+    assert page.paragraphs.len() == 1
+    assert page.paragraphs[0].text == "A⟦CUSTOM_XML⟧B"
+
+    let res: Result<docx_mcp.ooxml.PatchResult, docx_mcp.ooxml.OoxmlError> = try {
+        docx_mcp.ooxml.suggest_changes(xml.view_of(), "Ed", "2026-12-27T22:00:00Z", [
+            docx_mcp.ooxml.ChangeRequest { paragraph_index: 0, before: "AB", after: "CD" },
+        ])?
+    }
+    assert res is .Err(e) && e.code == "barrier_crossing"
+
+    // With nested <w:r><w:t>, projection still hides inner text behind ⟦CUSTOM_XML⟧ and refuses AB.
+    let raw_run = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>A</w:t></w:r><w:customXml w:element="tag"><w:r><w:t>Protected</w:t></w:r></w:customXml><w:r><w:t>B</w:t></w:r></w:p></w:body></w:document>"#
+    let xml_run = std.bytes.of_str(raw_run)
+    let page_run = docx_mcp.ooxml.read_paragraphs(xml_run.view_of(), 0, 10)?
+    assert page_run.paragraphs.len() == 1
+    assert page_run.paragraphs[0].text == "A⟦CUSTOM_XML⟧B"
+
+    let res_run: Result<docx_mcp.ooxml.PatchResult, docx_mcp.ooxml.OoxmlError> = try {
+        docx_mcp.ooxml.suggest_changes(xml_run.view_of(), "Ed", "2026-12-27T22:00:00Z", [
+            docx_mcp.ooxml.ChangeRequest { paragraph_index: 0, before: "AB", after: "CD" },
+        ])?
+    }
+    assert res_run is .Err(e) && e.code == "not_found"
+
+    let res_prot: Result<docx_mcp.ooxml.PatchResult, docx_mcp.ooxml.OoxmlError> = try {
+        docx_mcp.ooxml.suggest_changes(xml_run.view_of(), "Ed", "2026-12-27T22:00:00Z", [
+            docx_mcp.ooxml.ChangeRequest { paragraph_index: 0, before: "Protected", after: "Changed" },
+        ])?
+    }
+    assert res_prot is .Err(e) && e.code == "barrier_crossing"
+}
+
+test "revision nesting is scoped across w:txbxContent and exempted inside m:ctrlPr" {
+    let ins_txbx = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:ins w:id="1" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:drawing><w:txbxContent><w:p><w:ins w:id="2" w:author="B" w:date="2026-01-02T00:00:00Z"><w:r><w:t>ok</w:t></w:r></w:ins></w:p></w:txbxContent></w:drawing></w:r></w:ins></w:p></w:body></w:document>"#
+    assert docx_mcp.ooxml.validate_document(std.bytes.of_str(ins_txbx).view_of()).valid
+
+    let del_txbx = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:del w:id="1" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:drawing><w:txbxContent><w:p><w:r><w:t>ok</w:t></w:r></w:p></w:txbxContent></w:drawing></w:r></w:del></w:p></w:body></w:document>"#
+    assert docx_mcp.ooxml.validate_document(std.bytes.of_str(del_txbx).view_of()).valid
+
+    let ctrl_pr = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body><w:p><w:ins w:id="1" w:author="A" w:date="2026-01-01T00:00:00Z"><m:oMath><m:f><m:fPr><m:ctrlPr><w:ins w:id="2" w:author="B" w:date="2026-01-02T00:00:00Z"><w:rPr/></w:ins></m:ctrlPr></m:fPr></m:f></m:oMath></w:ins></w:p></w:body></w:document>"#
+    assert docx_mcp.ooxml.validate_document(std.bytes.of_str(ctrl_pr).view_of()).valid
+}
+
+test "signed decimal w:id normalization collides +1 with 1 and rejects -1" {
+    let plus_collide = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:ins w:id="1" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:t>a</w:t></w:r></w:ins><w:ins w:id="+1" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:t>b</w:t></w:r></w:ins></w:p></w:body></w:document>"#
+    let v_plus = docx_mcp.ooxml.validate_document(std.bytes.of_str(plus_collide).view_of())
+    assert !v_plus.valid
+    assert v_plus.errors.len() >= 1
+
+    let neg_one = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:ins w:id="-1" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:t>a</w:t></w:r></w:ins></w:p></w:body></w:document>"#
+    let v_neg = docx_mcp.ooxml.validate_document(std.bytes.of_str(neg_one).view_of())
+    assert !v_neg.valid
+    assert v_neg.errors.len() >= 1
+}
+
+test "w:r carrying local xmlns declaration stays readable and refuses editing" {
+    let raw = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r xmlns:ext="http://example.com/ext"><w:rPr><w:b/></w:rPr><w:t>Hello</w:t></w:r></w:p></w:body></w:document>"#
+    let xml = std.bytes.of_str(raw)
+    let page = docx_mcp.ooxml.read_paragraphs(xml.view_of(), 0, 10)?
+    assert page.paragraphs.len() == 1
+    assert page.paragraphs[0].text == "Hello"
+
+    let res: Result<docx_mcp.ooxml.PatchResult, docx_mcp.ooxml.OoxmlError> = try {
+        docx_mcp.ooxml.suggest_changes(xml.view_of(), "Ed", "2026-12-27T22:00:00Z", [
+            docx_mcp.ooxml.ChangeRequest { paragraph_index: 0, before: "Hello", after: "World" },
+        ])?
+    }
+    assert res is .Err(e) && e.code == "barrier_crossing"
+}
+
+test "author exceeding 255 UTF-16 code units with supplementary emoji is rejected" {
+    let xml = std.bytes.of_str(sample_doc_xml())
+    let emoji_128 = std.bytes.Bytes.new()
+    for _i in 0..128 {
+        emoji_128.push_str("😀")
+    }
+    let bad_res: Result<docx_mcp.ooxml.PatchResult, docx_mcp.ooxml.OoxmlError> = try {
+        docx_mcp.ooxml.suggest_changes(xml.view_of(), std.text.from_utf8_lossy(emoji_128.view_of()), "2026-12-27T22:00:00Z", [
+            docx_mcp.ooxml.ChangeRequest { paragraph_index: 1, before: "method", after: "approach" },
+        ])?
+    }
+    assert bad_res is .Err(e) && e.code == "invalid_author"
+}

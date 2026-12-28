@@ -1,0 +1,1564 @@
+namespace docx_mcp.revisions;
+
+/// Structured error returned by pure OOXML Track Changes inspection and update routines.
+@derive(Eq, Show)
+pub struct RevisionError {
+    pub code: str
+    pub message: str
+}
+
+/// Summary of one logical Track Change (paired replace, standalone delete, or standalone insert).
+@derive(Eq, Show, std.Json)
+pub struct TrackedChangeInfo {
+    pub change_id: str
+    pub kind: str
+    pub paragraph_index: u64
+    pub author: str
+    pub date: str
+    pub del_id: str
+    pub ins_id: str
+    pub before: str
+    pub after: str
+}
+
+/// Result of `update_change` with byte-spliced `word/document.xml` bytes.
+pub struct UpdateChangeResult {
+    pub xml_bytes: Vec<u8>
+    pub change_id: str
+    pub action: str
+    pub revision_ids: Vec<u64>
+    pub date: str
+}
+
+/// Disposition status of a previously proposed Track Change in a newer document revision.
+@derive(Eq, Show, std.Json)
+pub struct ChangeDisposition {
+    pub change_id: str
+    pub paragraph_index: u64
+    pub author: str
+    pub before: str
+    pub after: str
+    pub status: str
+}
+
+/// The only WordprocessingML namespace this tool understands; it must be bound to prefix `w`.
+const WML_NS: str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+
+/// Prefix of OOXML Strict relationship and namespace URIs (unsupported).
+const STRICT_OOXML_PREFIX: str = "http://purl.oclc.org/ooxml/"
+
+/// Maximum length of `w:author` in UTF-16 code units (MS-OI29500).
+const MAX_AUTHOR_CHARS: u64 = 255
+
+/// Highest revision `w:id` ever allocated (Word stores revision IDs as signed 32-bit integers).
+const MAX_REVISION_ID: u64 = 2147483647
+
+/// Internal error helper.
+fn make_err(code: str, message: str) -> RevisionError {
+    RevisionError { code: code.clone(), message: message.clone() }
+}
+
+/// Byte slice comparison against a UTF-8 string literal.
+fn bytes_eq(a: [u8], s: str) -> bool {
+    if a.len() != s.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != s.byte(i) { return false }
+    }
+    true
+}
+
+/// Copy a byte range from `buf` into an owned UTF-8 string (invalid bytes become U+FFFD).
+fn slice_str(buf: [u8], start: u64, end: u64) -> str {
+    std.text.from_utf8_lossy(buf[start..end])
+}
+
+/// Convert accumulated (already entity-decoded) `Bytes` to `str` without double-decoding.
+fn bytes_to_str(b: std.bytes.Bytes) -> str {
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// Return the token's qualified name as an owned string.
+fn qname_str(tok: xml.Token, buf: [u8]) -> str {
+    slice_str(buf, tok.name_start, tok.name_end)
+}
+
+/// Return the decoded value of a qualified attribute (e.g. `"w:id"`), if present.
+fn attr_q(tok: xml.Token, buf: [u8], qualified: str) -> Option<str> {
+    if tok.attr_qualified(buf, qualified) is .Some(a) {
+        .Some(a.value(buf))
+    } else {
+        .None
+    }
+}
+
+/// Format an `xml.Error` into a human-readable diagnostic string.
+fn fmt_xml_err(err: xml.Error) -> str {
+    match err {
+        .Malformed { at, fault } => "Malformed XML at byte $at: $fault",
+        .Truncated { at } => "Truncated XML token at byte $at",
+        .TooLarge { at, cap } => "XML token at byte $at exceeds cap $cap",
+        .TooManyAttributes { at, cap } => "XML tag at byte $at exceeds attribute cap $cap",
+        .WrongState { at } => "XML scanner wrong state at byte $at",
+    }
+}
+
+/// Check whether `s` is a non-empty run of ASCII decimal digits.
+fn is_decimal_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+/// Parse non-negative integer `w:id` values (accepting an optional leading `'+'`).
+fn parse_u64_strict(s: str) -> Option<u64> {
+    let trimmed = s.trim()
+    let unsigned = if trimmed.len() > 0 && trimmed.byte(0) == '+' {
+        trimmed[1..trimmed.len()].clone()
+    } else {
+        trimmed.clone()
+    }
+    if !is_decimal_digits(unsigned) { return .None }
+    let parsed: Option<u64> = try {
+        .Some(std.num.parse_u64(unsigned)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    parsed
+}
+
+/// Canonical form of a `w:id` value: decimal IDs lose surrounding whitespace, an optional
+/// leading `'+'`, and leading zeros (so `"+01"`, `"01"`, and `"1"` collide).
+fn normalize_decimal_id(s: str) -> str {
+    let t = s.trim()
+    let unsigned = if t.len() > 0 && t.byte(0) == '+' {
+        t[1..t.len()].clone()
+    } else {
+        t.clone()
+    }
+    if !is_decimal_digits(unsigned) { return s.clone() }
+    let i: u64 = 0
+    while i + 1 < unsigned.len() && unsigned.byte(i) == '0' {
+        i += 1
+    }
+    unsigned[i..unsigned.len()].clone()
+}
+
+/// Record namespace declarations on one tag that this tool cannot handle safely: the
+/// WordprocessingML namespace bound to any prefix other than `w` (or as the default namespace),
+/// and prefix `w` bound to any other namespace. Fails immediately with `strict_ooxml_unsupported`
+/// if any `xmlns` / `xmlns:*` value starts with `http://purl.oclc.org/ooxml/`.
+fn check_namespace_decls(tok: xml.Token, buf: [u8], q: str, mut errs: Vec<str>) fails { RevisionError } {
+    let attrs = tok.attrs(buf)
+    while true {
+        let .Some(a) = attrs.next(buf) else { break }
+        let aq = a.qualified(buf)
+        if bytes_eq(aq, "xmlns") {
+            let val = a.value(buf)
+            if val.starts_with(STRICT_OOXML_PREFIX) {
+                fail make_err("strict_ooxml_unsupported", "OOXML Strict packages (purl.oclc.org) are not supported")
+            } else if val == WML_NS {
+                errs.push("Default namespace bound to WordprocessingML on <$q> is unsupported (only prefix 'w' is supported)")
+            }
+        } else if aq.len() > 6 && bytes_eq(a.prefix(buf), "xmlns") {
+            let prefix = slice_str(aq, 6, aq.len())
+            let val = a.value(buf)
+            if val.starts_with(STRICT_OOXML_PREFIX) {
+                fail make_err("strict_ooxml_unsupported", "OOXML Strict packages (purl.oclc.org) are not supported")
+            } else if prefix == "w" {
+                if val != WML_NS {
+                    errs.push("Prefix 'w' bound to unsupported namespace \"$val\" on <$q>")
+                }
+            } else if val == WML_NS {
+                errs.push("WordprocessingML namespace aliased to prefix '$prefix' on <$q> is unsupported (only prefix 'w' is supported)")
+            }
+        }
+    }
+}
+
+/// Return true if `q` is protected/foreign XML that must never be overwritten or unwrapped
+/// inside a target `<w:del>` or `<w:ins>` span.
+fn is_protected_inner_elem(q: str) -> bool {
+    // Nested revisions
+    q == "w:ins" ||
+    q == "w:del" ||
+    q == "w:moveFrom" ||
+    q == "w:moveTo" ||
+    q == "w:rPrChange" ||
+    q == "w:pPrChange" ||
+    q == "w:tblPrChange" ||
+    q == "w:trPrChange" ||
+    q == "w:tcPrChange" ||
+    q == "w:sectPrChange" ||
+    // Comment markers
+    q == "w:commentRangeStart" ||
+    q == "w:commentRangeEnd" ||
+    q == "w:commentReference" ||
+    // Bookmarks
+    q == "w:bookmarkStart" ||
+    q == "w:bookmarkEnd" ||
+    // Fields
+    q == "w:fldChar" ||
+    q == "w:fldSimple" ||
+    q == "w:instrText" ||
+    q == "w:delInstrText" ||
+    // Notes / drawings / math / objects / content controls / customXml
+    q == "w:footnoteReference" ||
+    q == "w:endnoteReference" ||
+    q == "w:drawing" ||
+    q == "w:pict" ||
+    q == "w:object" ||
+    q == "w:sdt" ||
+    q == "w:smartTag" ||
+    q == "mc:AlternateContent" ||
+    q == "m:oMath" ||
+    q == "m:oMathPara" ||
+    q == "w:customXml"
+}
+
+/// Check whether `s` exceeds `limit` UTF-16 code units (matching .NET / Open-XML-SDK `string.Length`).
+fn exceeds_char_limit(s: str, limit: u64) -> bool {
+    let units: u64 = 0
+    for cp in s.chars() {
+        units += if cp > 0xFFFF { 2 } else { 1 }
+        if units > limit { return true }
+    }
+    false
+}
+
+/// Return true for XML 1.0 disallowed code points.
+fn is_disallowed_xml_char(cp: u32) -> bool {
+    cp <= 0x0008 ||
+    cp == 0x000B ||
+    cp == 0x000C ||
+    (cp >= 0x000E && cp <= 0x001F) ||
+    cp == 0xFFFE ||
+    cp == 0xFFFF
+}
+
+/// Check for forbidden control characters (XML 1.0 disallowed plus TAB/LF/CR) in edit text.
+fn has_forbidden_edit_char(s: str) -> bool {
+    for cp in s.chars() {
+        if is_disallowed_xml_char(cp) || cp == 0x09 || cp == 0x0A || cp == 0x0D {
+            return true
+        }
+    }
+    false
+}
+
+/// Check for forbidden control characters in metadata text (author/date).
+fn has_forbidden_attr_char(s: str) -> bool {
+    for cp in s.chars() {
+        if is_disallowed_xml_char(cp) || cp == 0x09 || cp == 0x0A || cp == 0x0D {
+            return true
+        }
+    }
+    false
+}
+
+/// Check if edit text contains reserved inline placeholder markers (`⟦` or `⟧`).
+fn has_reserved_marker(s: str) -> bool {
+    for cp in s.chars() {
+        if cp == 0x27E6 || cp == 0x27E7 {
+            return true
+        }
+    }
+    false
+}
+
+/// Check if an element name acts as a container where nested `<w:p>` must be ignored.
+fn is_nested_p_container(q: str) -> bool {
+    q == "w:drawing" ||
+    q == "w:pict" ||
+    q == "mc:AlternateContent" ||
+    q == "w:txbxContent" ||
+    q == "v:textbox"
+}
+
+/// Check if an element name is an opaque barrier whose text is not visible in the document.
+fn is_opaque_barrier(q: str) -> bool {
+    q == "w:del" ||
+    q == "w:moveFrom" ||
+    q == "w:sdtPr" ||
+    q == "w:drawing" ||
+    q == "w:pict" ||
+    q == "mc:AlternateContent" ||
+    q == "m:oMath" ||
+    q == "m:oMathPara"
+}
+
+/// Check if an element name breaks adjacency between `<w:del>` and `<w:ins>`.
+fn is_pair_barrier(q: str) -> bool {
+    q == "w:drawing" ||
+    q == "w:pict" ||
+    q == "mc:AlternateContent" ||
+    q == "m:oMath" ||
+    q == "m:oMathPara" ||
+    q == "w:hyperlink" ||
+    q == "w:sdt" ||
+    q == "w:customXml" ||
+    q == "w:fldChar" ||
+    q == "w:fldSimple" ||
+    q == "w:bookmarkStart" ||
+    q == "w:bookmarkEnd" ||
+    q == "w:commentRangeStart" ||
+    q == "w:commentRangeEnd" ||
+    q == "w:tab" ||
+    q == "w:br" ||
+    q == "w:cr" ||
+    q == "w:noBreakHyphen" ||
+    q == "w:softHyphen" ||
+    q == "w:sym" ||
+    q == "w:footnoteReference" ||
+    q == "w:endnoteReference" ||
+    q == "w:commentReference" ||
+    q == "w:moveFrom" ||
+    q == "w:moveTo"
+}
+
+/// Raw `<w:del>` or `<w:ins>` node with exact XML byte offsets.
+struct RawRev {
+    kind: str // "del" or "ins"
+    id: str
+    author: str
+    date: str
+    paragraph_index: u64
+    xml_start: u64
+    xml_end: u64
+    inner_start: u64
+    inner_end: u64
+    is_empty: bool
+    text: str
+    has_first_rpr: bool
+    first_rpr_start: u64
+    first_rpr_end: u64
+    /// True if no non-empty text or barrier occurred between the previous raw rev and this one.
+    adjacent_to_prev: bool
+    /// True if this revision begins inside an open complex field (`w:fldChar`), `w:fldSimple`, or `ZOTERO_*` bookmark span.
+    in_protected_span: bool
+}
+
+/// Active `<w:del>` / `<w:ins>` parser state.
+struct ActiveRev {
+    active: bool
+    kind: str
+    id: str
+    author: str
+    date: str
+    paragraph_index: u64
+    xml_start: u64
+    inner_start: u64
+    depth: u64
+    in_r: bool
+    r_depth: u64
+    in_rpr: bool
+    rpr_depth: u64
+    has_first_rpr: bool
+    first_rpr_start: u64
+    first_rpr_end: u64
+    in_text: bool
+    text_bytes: std.bytes.Bytes
+    adjacent_to_prev: bool
+    in_protected_span: bool
+}
+
+fn ActiveRev.empty() -> ActiveRev {
+    ActiveRev {
+        active: false,
+        kind: "",
+        id: "",
+        author: "",
+        date: "",
+        paragraph_index: 0,
+        xml_start: 0,
+        inner_start: 0,
+        depth: 0,
+        in_r: false,
+        r_depth: 0,
+        in_rpr: false,
+        rpr_depth: 0,
+        has_first_rpr: false,
+        first_rpr_start: 0,
+        first_rpr_end: 0,
+        in_text: false,
+        text_bytes: std.bytes.Bytes.new(),
+        adjacent_to_prev: false,
+        in_protected_span: false,
+    }
+}
+
+/// Paired logical tracked change retaining byte spans for both sides.
+struct PairedChange {
+    info: TrackedChangeInfo
+    del_node: Option<RawRev>
+    ins_node: Option<RawRev>
+}
+
+/// Parsed document view for Track Changes listing, editing, and disposition comparison.
+struct RevisionsDoc {
+    raw_revs: Vec<RawRev>
+    paragraph_texts: Vec<str>
+    max_w_id: u64
+    has_w_id: bool
+    w_id_overflow: bool
+    ns_errors: Vec<str>
+}
+
+/// Single XML byte-span replacement patch.
+struct BytePatch {
+    start: u64
+    end: u64
+    replacement: Vec<u8>
+}
+
+/// Scan `xml_bytes` in a single push so every token offset is exact.
+fn parse_revisions_doc(xml_bytes: [u8]) -> RevisionsDoc fails { RevisionError } {
+    if xml_bytes.len() == 0 {
+        fail make_err("malformed_xml", "word/document.xml is empty")
+    }
+    let scanner = xml.Scanner.new()
+    scanner.push(xml_bytes)
+    scanner.finish()
+    let tokens: Vec<xml.Token> = []
+    while true {
+        let step = scanner.next() catch { e => fail make_err("malformed_xml", fmt_xml_err(e)) }
+        match step {
+            .Token { token } => tokens.push(token),
+            .NeedMore => fail make_err("malformed_xml", "Unexpected NeedMore after Scanner.finish()"),
+            .Eof => break,
+        }
+    }
+
+    let raw_revs: Vec<RawRev> = []
+    let paragraph_texts: Vec<str> = []
+    let ns_errors: Vec<str> = []
+    let max_w_id: u64 = 0
+    let has_w_id: bool = false
+    let w_id_overflow: bool = false
+
+    let stack: Vec<str> = []
+    let seen_root: bool = false
+    let body_depth: u64 = 0
+    let nested_p_ignore_depth: u64 = 0
+    let mc_fallback_depth: u64 = 0
+    let opaque_depth: u64 = 0
+    let field_depth: u64 = 0
+    let fld_simple_depth: u64 = 0
+    let sdt_depth: u64 = 0
+    let zotero_bm_ids: Vec<str> = []
+
+    let in_top_p: bool = false
+    let cur_p_idx: u64 = 0
+    let in_ppr: bool = false
+    let ppr_depth: u64 = 0
+    let in_plain_rpr: bool = false
+    let plain_rpr_depth: u64 = 0
+    let p_direct_depth: u64 = 0
+    let cur_p_vis = std.bytes.Bytes.new()
+
+    let in_vis_t: bool = false
+    let cur_vis_t = std.bytes.Bytes.new()
+
+    let active_rev = ActiveRev.empty()
+    let has_rev_in_p: bool = false
+    let gap_broken: bool = true
+
+    for ti in 0..tokens.len() {
+        let tok = tokens[ti]
+        match tok.kind {
+            .StartTag | .EmptyTag => {
+                let is_empty = tok.kind is .EmptyTag
+                let q = qname_str(tok, xml_bytes)
+                let parent = if stack.len() > 0 { stack[stack.len() - 1] } else { "" }
+
+                // Refuse OOXML Strict namespaces and record WordprocessingML namespace aliases.
+                check_namespace_decls(tok, xml_bytes, q, mut ns_errors)?
+
+                if stack.len() == 0 {
+                    if !seen_root {
+                        if q != "w:document" {
+                            ns_errors.push("Root element <$q> is not <w:document>")
+                        } else if (attr_q(tok, xml_bytes, "xmlns:w") ?? "") != WML_NS {
+                            ns_errors.push("<w:document> is missing the xmlns:w=\"$WML_NS\" namespace binding")
+                        }
+                    }
+                    seen_root = true
+                }
+
+                // Track global max w:id across the whole document for fresh ID allocation.
+                if attr_q(tok, xml_bytes, "w:id") is .Some(id_str) {
+                    let id_trimmed = id_str.trim()
+                    let is_pos_dec = is_decimal_digits(id_trimmed) ||
+                        (id_trimmed.len() > 1 && id_trimmed.byte(0) == '+' && is_decimal_digits(id_trimmed[1..id_trimmed.len()]))
+                    if is_pos_dec {
+                        if parse_u64_strict(id_trimmed) is .Some(id_num) {
+                            if id_num > MAX_REVISION_ID {
+                                w_id_overflow = true
+                            }
+                            if !has_w_id || id_num > max_w_id {
+                                max_w_id = id_num
+                                has_w_id = true
+                            }
+                        } else {
+                            w_id_overflow = true
+                        }
+                    }
+                }
+
+                // Track mc:Fallback so fallback duplicates are ignored.
+                if q == "mc:Fallback" && !is_empty {
+                    mc_fallback_depth += 1
+                }
+
+                // Track body and nested-paragraph containers.
+                if q == "w:body" && !is_empty {
+                    body_depth += 1
+                }
+                if is_nested_p_container(q) && !is_empty {
+                    nested_p_ignore_depth += 1
+                }
+
+                // Top-level `<w:body>/<w:p>` entry (skipping mc:Fallback and nested textbox `<w:p>`).
+                if q == "w:p" && body_depth > 0 && parent == "w:body" && !in_top_p && nested_p_ignore_depth == 0 && mc_fallback_depth == 0 {
+                    cur_p_idx = paragraph_texts.len()
+                    if is_empty {
+                        paragraph_texts.push("")
+                    } else {
+                        in_top_p = true
+                        in_ppr = false
+                        ppr_depth = 0
+                        in_plain_rpr = false
+                        plain_rpr_depth = 0
+                        p_direct_depth = 0
+                        cur_p_vis.clear()
+                        has_rev_in_p = false
+                        gap_broken = true
+                    }
+                } else if in_top_p && mc_fallback_depth == 0 {
+                    if active_rev.active {
+                        if !is_empty {
+                            active_rev.depth += 1
+                        }
+                        if active_rev.in_rpr {
+                            if !is_empty {
+                                active_rev.rpr_depth += 1
+                            }
+                        } else if active_rev.in_r {
+                            if !is_empty {
+                                active_rev.r_depth += 1
+                            }
+                            if !active_rev.has_first_rpr && q == "w:rPr" && active_rev.r_depth <= 2 && !active_rev.in_text {
+                                active_rev.has_first_rpr = true
+                                active_rev.first_rpr_start = tok.start
+                                if is_empty {
+                                    active_rev.first_rpr_end = tok.end
+                                } else {
+                                    active_rev.in_rpr = true
+                                    active_rev.rpr_depth = 1
+                                }
+                            } else if !active_rev.in_text && ((active_rev.kind == "del" && q == "w:delText") || (active_rev.kind == "ins" && q == "w:t")) {
+                                if !is_empty {
+                                    active_rev.in_text = true
+                                }
+                            }
+                        } else if q == "w:r" {
+                            if !is_empty {
+                                active_rev.in_r = true
+                                active_rev.r_depth = 1
+                            }
+                        } else if !active_rev.in_text && ((active_rev.kind == "del" && q == "w:delText") || (active_rev.kind == "ins" && q == "w:t")) {
+                            if !is_empty {
+                                active_rev.in_text = true
+                            }
+                        }
+                        // Also record visible text inside `<w:ins>` when not inside opaque barriers.
+                        if active_rev.kind == "ins" && q == "w:t" && !is_empty && opaque_depth == 0 && !active_rev.in_rpr && !in_vis_t {
+                            in_vis_t = true
+                            cur_vis_t.clear()
+                        }
+                    } else if in_ppr {
+                        if !is_empty {
+                            ppr_depth += 1
+                        }
+                    } else if in_plain_rpr {
+                        if !is_empty {
+                            plain_rpr_depth += 1
+                        }
+                    } else if q == "w:pPr" && p_direct_depth == 0 {
+                        if !is_empty {
+                            in_ppr = true
+                            ppr_depth = 1
+                        }
+                    } else if q == "w:rPr" {
+                        if !is_empty {
+                            in_plain_rpr = true
+                            plain_rpr_depth = 1
+                            p_direct_depth += 1
+                        }
+                    } else if (q == "w:del" || q == "w:ins") && nested_p_ignore_depth == 0 {
+                        let rk = if q == "w:del" { "del" } else { "ins" }
+                        let rid = attr_q(tok, xml_bytes, "w:id") ?? ""
+                        let rauthor = attr_q(tok, xml_bytes, "w:author") ?? ""
+                        let rdate_utc = attr_q(tok, xml_bytes, "w16du:dateUtc") ?? ""
+                        let rdate = if !rdate_utc.is_empty() {
+                            rdate_utc
+                        } else {
+                            attr_q(tok, xml_bytes, "w:date") ?? ""
+                        }
+                        let is_adj = has_rev_in_p && !gap_broken
+                        let in_prot = field_depth > 0 || fld_simple_depth > 0 || sdt_depth > 0 || zotero_bm_ids.len() > 0
+                        if is_empty {
+                            raw_revs.push(RawRev {
+                                kind: rk,
+                                id: rid,
+                                author: rauthor,
+                                date: rdate,
+                                paragraph_index: cur_p_idx,
+                                xml_start: tok.start,
+                                xml_end: tok.end,
+                                inner_start: tok.end,
+                                inner_end: tok.end,
+                                is_empty: true,
+                                text: "",
+                                has_first_rpr: false,
+                                first_rpr_start: 0,
+                                first_rpr_end: 0,
+                                adjacent_to_prev: is_adj,
+                                in_protected_span: in_prot,
+                            })
+                            has_rev_in_p = true
+                            gap_broken = false
+                        } else {
+                            active_rev = ActiveRev {
+                                active: true,
+                                kind: rk,
+                                id: rid,
+                                author: rauthor,
+                                date: rdate,
+                                paragraph_index: cur_p_idx,
+                                xml_start: tok.start,
+                                inner_start: tok.end,
+                                depth: 1,
+                                in_r: false,
+                                r_depth: 0,
+                                in_rpr: false,
+                                rpr_depth: 0,
+                                has_first_rpr: false,
+                                first_rpr_start: 0,
+                                first_rpr_end: 0,
+                                in_text: false,
+                                text_bytes: std.bytes.Bytes.new(),
+                                adjacent_to_prev: is_adj,
+                                in_protected_span: in_prot,
+                            }
+                            p_direct_depth += 1
+                        }
+                    } else {
+                        if is_pair_barrier(q) {
+                            gap_broken = true
+                        }
+                        if q == "w:t" && !is_empty && opaque_depth == 0 && !in_vis_t {
+                            in_vis_t = true
+                            cur_vis_t.clear()
+                        }
+                        if !is_empty {
+                            p_direct_depth += 1
+                        }
+                    }
+                }
+
+                // Track story-wide complex field depth (`w:fldChar`), `w:fldSimple`, and `ZOTERO_*` bookmark spans.
+                if mc_fallback_depth == 0 {
+                    if q == "w:fldChar" {
+                        let ftype = attr_q(tok, xml_bytes, "w:fldCharType") ?? ""
+                        if ftype == "begin" {
+                            field_depth += 1
+                        } else if ftype == "end" && field_depth > 0 {
+                            field_depth -= 1
+                        }
+                    } else if q == "w:fldSimple" && !is_empty {
+                        fld_simple_depth += 1
+                    } else if q == "w:sdt" && !is_empty {
+                        sdt_depth += 1
+                    } else if q == "w:bookmarkStart" {
+                        let b_name = attr_q(tok, xml_bytes, "w:name") ?? ""
+                        if b_name.starts_with("ZOTERO_") {
+                            let b_id = attr_q(tok, xml_bytes, "w:id") ?? ""
+                            zotero_bm_ids.push(normalize_decimal_id(b_id))
+                        }
+                    } else if q == "w:bookmarkEnd" {
+                        let b_id = attr_q(tok, xml_bytes, "w:id") ?? ""
+                        let b_id_norm = normalize_decimal_id(b_id)
+                        let zi = zotero_bm_ids.len()
+                        while zi > 0 {
+                            zi -= 1
+                            if zotero_bm_ids[zi] == b_id_norm {
+                                let _ = try { zotero_bm_ids.remove(zi)? }
+                                break
+                            }
+                        }
+                    }
+                }
+
+                // Update opaque barrier depth after checking entry.
+                if is_opaque_barrier(q) && !is_empty {
+                    opaque_depth += 1
+                }
+
+                if !is_empty {
+                    stack.push(q)
+                }
+            }
+            .EndTag => {
+                let q = qname_str(tok, xml_bytes)
+                if stack.len() > 0 {
+                    let _ = try { stack.pop()? }
+                }
+
+                // Finish visible `<w:t>` tracking (plain accepted text only; exclude pending `<w:ins>`).
+                if q == "w:t" && in_vis_t {
+                    let decoded = bytes_to_str(cur_vis_t)
+                    if in_top_p && mc_fallback_depth == 0 && nested_p_ignore_depth == 0 && !in_ppr && opaque_depth == 0 && !active_rev.active {
+                        cur_p_vis.push_str(decoded)
+                        if decoded.len() > 0 {
+                            gap_broken = true
+                        }
+                    }
+                    cur_vis_t.clear()
+                    in_vis_t = false
+                }
+
+                if in_top_p && mc_fallback_depth == 0 {
+                    if active_rev.active {
+                        if active_rev.in_text && ((active_rev.kind == "del" && q == "w:delText") || (active_rev.kind == "ins" && q == "w:t")) {
+                            active_rev.in_text = false
+                        }
+                        if active_rev.in_rpr {
+                            if active_rev.rpr_depth > 0 {
+                                active_rev.rpr_depth -= 1
+                            }
+                            if active_rev.rpr_depth == 0 {
+                                active_rev.in_rpr = false
+                                active_rev.first_rpr_end = tok.end
+                            }
+                        }
+                        if active_rev.in_r {
+                            if active_rev.r_depth > 0 {
+                                active_rev.r_depth -= 1
+                            }
+                            if active_rev.r_depth == 0 {
+                                active_rev.in_r = false
+                            }
+                        }
+                        if active_rev.depth > 0 {
+                            active_rev.depth -= 1
+                        }
+                        if active_rev.depth == 0 {
+                            let finished = std.mem.replace(mut active_rev, ActiveRev.empty())
+                            raw_revs.push(RawRev {
+                                kind: finished.kind,
+                                id: finished.id,
+                                author: finished.author,
+                                date: finished.date,
+                                paragraph_index: finished.paragraph_index,
+                                xml_start: finished.xml_start,
+                                xml_end: tok.end,
+                                inner_start: finished.inner_start,
+                                inner_end: tok.start,
+                                is_empty: false,
+                                text: bytes_to_str(finished.text_bytes),
+                                has_first_rpr: finished.has_first_rpr,
+                                first_rpr_start: finished.first_rpr_start,
+                                first_rpr_end: finished.first_rpr_end,
+                                adjacent_to_prev: finished.adjacent_to_prev,
+                                in_protected_span: finished.in_protected_span,
+                            })
+                            has_rev_in_p = true
+                            gap_broken = false
+                            if p_direct_depth > 0 {
+                                p_direct_depth -= 1
+                            }
+                        }
+                    } else if in_ppr {
+                        if ppr_depth > 0 {
+                            ppr_depth -= 1
+                        }
+                        if ppr_depth == 0 {
+                            in_ppr = false
+                        }
+                    } else if in_plain_rpr {
+                        if plain_rpr_depth > 0 {
+                            plain_rpr_depth -= 1
+                        }
+                        if plain_rpr_depth == 0 {
+                            in_plain_rpr = false
+                        }
+                        if p_direct_depth > 0 {
+                            p_direct_depth -= 1
+                        }
+                    } else if q == "w:p" && p_direct_depth == 0 {
+                        paragraph_texts.push(bytes_to_str(cur_p_vis))
+                        cur_p_vis.clear()
+                        in_top_p = false
+                        has_rev_in_p = false
+                        gap_broken = true
+                    } else if p_direct_depth > 0 {
+                        p_direct_depth -= 1
+                    }
+                }
+
+                if q == "w:fldSimple" && mc_fallback_depth == 0 && fld_simple_depth > 0 {
+                    fld_simple_depth -= 1
+                }
+                if q == "w:sdt" && mc_fallback_depth == 0 && sdt_depth > 0 {
+                    sdt_depth -= 1
+                }
+                if is_opaque_barrier(q) && opaque_depth > 0 {
+                    opaque_depth -= 1
+                }
+                if is_nested_p_container(q) && nested_p_ignore_depth > 0 {
+                    nested_p_ignore_depth -= 1
+                }
+                if q == "w:body" && body_depth > 0 {
+                    body_depth -= 1
+                }
+                if q == "mc:Fallback" && mc_fallback_depth > 0 {
+                    mc_fallback_depth -= 1
+                }
+            }
+            .Text => {
+                let raw = tok.content(xml_bytes)
+                if active_rev.active && active_rev.in_text {
+                    xml.decode_into(raw, mut active_rev.text_bytes)
+                }
+                if in_vis_t {
+                    xml.decode_into(raw, mut cur_vis_t)
+                }
+            }
+            .Cdata => {
+                let raw = tok.content(xml_bytes)
+                if active_rev.active && active_rev.in_text {
+                    active_rev.text_bytes.push_bytes(raw)
+                }
+                if in_vis_t {
+                    cur_vis_t.push_bytes(raw)
+                }
+            }
+            .Comment | .Pi | .Declaration => ()
+        }
+    }
+
+    RevisionsDoc {
+        raw_revs,
+        paragraph_texts,
+        max_w_id,
+        has_w_id,
+        w_id_overflow,
+        ns_errors,
+    }
+}
+
+/// Copy a `RawRev` into an owned value.
+fn clone_raw_rev(r: RawRev) -> RawRev {
+    RawRev {
+        kind: r.kind.clone(),
+        id: r.id.clone(),
+        author: r.author.clone(),
+        date: r.date.clone(),
+        paragraph_index: r.paragraph_index,
+        xml_start: r.xml_start,
+        xml_end: r.xml_end,
+        inner_start: r.inner_start,
+        inner_end: r.inner_end,
+        is_empty: r.is_empty,
+        text: r.text.clone(),
+        has_first_rpr: r.has_first_rpr,
+        first_rpr_start: r.first_rpr_start,
+        first_rpr_end: r.first_rpr_end,
+        adjacent_to_prev: r.adjacent_to_prev,
+        in_protected_span: r.in_protected_span,
+    }
+}
+
+/// Pair adjacent `<w:del>` + `<w:ins>` (same paragraph, same author, no intervening text/barriers).
+fn pair_raw_revs(raw_revs: Vec<RawRev>) -> Vec<PairedChange> {
+    let out: Vec<PairedChange> = []
+    let i: u64 = 0
+    while i < raw_revs.len() {
+        let cur = clone_raw_rev(raw_revs[i])
+        if cur.kind == "del" && i + 1 < raw_revs.len() {
+            let nxt = clone_raw_rev(raw_revs[i + 1])
+            if nxt.kind == "ins" &&
+               nxt.adjacent_to_prev &&
+               nxt.paragraph_index == cur.paragraph_index &&
+               nxt.author == cur.author {
+                let date = if !nxt.date.is_empty() { nxt.date.clone() } else { cur.date.clone() }
+                let cid = "${cur.id}:${nxt.id}"
+                out.push(PairedChange {
+                    info: TrackedChangeInfo {
+                        change_id: cid,
+                        kind: "replace",
+                        paragraph_index: cur.paragraph_index,
+                        author: cur.author.clone(),
+                        date,
+                        del_id: cur.id.clone(),
+                        ins_id: nxt.id.clone(),
+                        before: cur.text.clone(),
+                        after: nxt.text.clone(),
+                    },
+                    del_node: .Some(cur),
+                    ins_node: .Some(nxt),
+                })
+                i += 2
+                continue
+            }
+        }
+        if cur.kind == "del" {
+            out.push(PairedChange {
+                info: TrackedChangeInfo {
+                    change_id: cur.id.clone(),
+                    kind: "delete",
+                    paragraph_index: cur.paragraph_index,
+                    author: cur.author.clone(),
+                    date: cur.date.clone(),
+                    del_id: cur.id.clone(),
+                    ins_id: "",
+                    before: cur.text.clone(),
+                    after: "",
+                },
+                del_node: .Some(cur),
+                ins_node: .None,
+            })
+        } else {
+            out.push(PairedChange {
+                info: TrackedChangeInfo {
+                    change_id: cur.id.clone(),
+                    kind: "insert",
+                    paragraph_index: cur.paragraph_index,
+                    author: cur.author.clone(),
+                    date: cur.date.clone(),
+                    del_id: "",
+                    ins_id: cur.id.clone(),
+                    before: "",
+                    after: cur.text.clone(),
+                },
+                del_node: .None,
+                ins_node: .Some(cur),
+            })
+        }
+        i += 1
+    }
+    out
+}
+
+/// List all top-level `<w:body>/<w:p>` Track Changes in `xml_bytes`, pairing adjacent `<w:del>` + `<w:ins>`.
+pub fn list_changes(xml_bytes: [u8]) -> Vec<TrackedChangeInfo> fails { RevisionError } {
+    let doc = parse_revisions_doc(xml_bytes)?
+    let paired = pair_raw_revs(doc.raw_revs)
+    let out: Vec<TrackedChangeInfo> = []
+    for i in 0..paired.len() {
+        out.push(paired[i].info.clone())
+    }
+    out
+}
+
+/// Build `<w:ins w:id="{ins_id}" w:author="..." w:date="..."><w:r>{rpr}<w:t xml:space="preserve">{escaped}</w:t></w:r></w:ins>`.
+fn build_ins_xml(
+    xml_bytes: [u8],
+    ins_id: str,
+    author: str,
+    iso_date: str,
+    has_rpr: bool,
+    rpr_start: u64,
+    rpr_end: u64,
+    text: str,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<w:ins w:id=\"")
+    xml.escape_attr(mut out, ins_id)
+    out.push_str("\" w:author=\"")
+    xml.escape_attr(mut out, author)
+    out.push_str("\" w:date=\"")
+    xml.escape_attr(mut out, iso_date)
+    out.push_str("\"><w:r>")
+    if has_rpr && rpr_end > rpr_start {
+        out.push_bytes(xml_bytes[rpr_start..rpr_end])
+    }
+    out.push_str("<w:t xml:space=\"preserve\">")
+    xml.escape_text(mut out, text)
+    out.push_str("</w:t></w:r></w:ins>")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Unwrap `<w:del>...</w:del>` inner XML by renaming `<w:delText` / `</w:delText>` tags to `<w:t` / `</w:t>`
+/// while keeping every run's `<w:rPr>`, attributes, and text bytes intact.
+fn unwrap_del_inner(inner_bytes: [u8]) -> Vec<u8> fails { RevisionError } {
+    if inner_bytes.len() == 0 {
+        return []
+    }
+    let scanner = xml.Scanner.new()
+    scanner.push(inner_bytes)
+    scanner.finish()
+    let patches: Vec<BytePatch> = []
+    while true {
+        let step = scanner.next() catch { e => fail make_err("malformed_xml", fmt_xml_err(e)) }
+        match step {
+            .Token { token } => match token.kind {
+                .StartTag | .EmptyTag | .EndTag => {
+                    if bytes_eq(inner_bytes[token.name_start..token.name_end], "w:delText") {
+                        let repl = std.bytes.Bytes.new()
+                        repl.push_str("w:t")
+                        patches.push(BytePatch {
+                            start: token.name_start,
+                            end: token.name_end,
+                            replacement: std.bytes.Bytes.into_vec(move repl),
+                        })
+                    }
+                }
+                .Text | .Cdata | .Comment | .Pi | .Declaration => ()
+            }
+            .NeedMore => fail make_err("malformed_xml", "Unexpected NeedMore after Scanner.finish()"),
+            .Eof => break,
+        }
+    }
+    splice_patches(inner_bytes, mut patches)
+}
+
+/// Apply disjoint byte patches sorted by start offset ascending, leaving all other bytes identical.
+fn splice_patches(xml_bytes: [u8], mut patches: Vec<BytePatch>) -> Vec<u8> {
+    if patches.len() == 0 {
+        let out = std.bytes.Bytes.with_capacity(xml_bytes.len())
+        out.push_bytes(xml_bytes)
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    patches.sort_by { a, b =>
+        if a.start < b.start {
+            .Less
+        } else if a.start > b.start {
+            .Greater
+        } else if a.end < b.end {
+            .Less
+        } else if a.end > b.end {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(xml_bytes.len() + 128)
+    let cursor: u64 = 0
+    for pi in 0..patches.len() {
+        let p = patches[pi]
+        if p.start > cursor {
+            out.push_bytes(xml_bytes[cursor..p.start])
+        }
+        out.push_bytes(p.replacement.view_of())
+        cursor = p.end
+    }
+    if cursor < xml_bytes.len() {
+        out.push_bytes(xml_bytes[cursor..xml_bytes.len()])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Ensure a target `<w:del>` or `<w:ins>` node neither lies inside a complex field/`ZOTERO_*`
+/// bookmark span nor contains nested revisions, comments, bookmarks, fields, notes, drawings,
+/// math, or `customXml`.
+fn ensure_span_unprotected(xml_bytes: [u8], rev: RawRev) fails { RevisionError } {
+    if rev.in_protected_span {
+        fail make_err(
+            "contains_protected_content",
+            "cannot modify <w:${rev.kind} w:id=\"${rev.id}\"> because it lies inside a complex field or ZOTERO bookmark span",
+        )
+    }
+    if rev.is_empty || rev.inner_end <= rev.inner_start {
+        return
+    }
+    let inner_bytes = xml_bytes[rev.inner_start..rev.inner_end]
+    let scanner = xml.Scanner.new()
+    scanner.push(inner_bytes)
+    scanner.finish()
+    while true {
+        let step = scanner.next() catch { e => fail make_err("malformed_xml", fmt_xml_err(e)) }
+        match step {
+            .Token { token } => match token.kind {
+                .StartTag | .EmptyTag => {
+                    let q = qname_str(token, inner_bytes)
+                    if is_protected_inner_elem(q) {
+                        fail make_err(
+                            "contains_protected_content",
+                            "cannot modify <w:${rev.kind} w:id=\"${rev.id}\"> because it contains protected element <$q>",
+                        )
+                    }
+                }
+                .EndTag | .Text | .Cdata | .Comment | .Pi | .Declaration => ()
+            }
+            .NeedMore => fail make_err("malformed_xml", "Unexpected NeedMore after Scanner.finish()"),
+            .Eof => break,
+        }
+    }
+}
+
+/// Push `id` parsed as `u64` into `out` if it is a valid non-negative decimal integer.
+fn push_id_num(mut out: Vec<u64>, id_str: str) {
+    if parse_u64_strict(id_str) is .Some(n) {
+        out.push(n)
+    }
+}
+
+/// Edit or revert one existing Track Change owned by `author`, splicing only the target byte span.
+pub fn update_change(
+    xml_bytes: [u8],
+    change_id: str,
+    author: str,
+    iso_date: str,
+    action: str,
+    new_after: Option<str>,
+) -> UpdateChangeResult fails { RevisionError } {
+    if author.trim().is_empty() {
+        fail make_err("invalid_author", "author must be non-empty")
+    }
+    if exceeds_char_limit(author, MAX_AUTHOR_CHARS) {
+        fail make_err("invalid_author", "author must not exceed $MAX_AUTHOR_CHARS UTF-16 code units")
+    }
+    if has_forbidden_attr_char(author) {
+        fail make_err("invalid_author", "author must not contain disallowed XML 1.0 control characters")
+    }
+    if has_forbidden_attr_char(iso_date) {
+        fail make_err("invalid_date", "iso_date must not contain disallowed XML 1.0 control characters")
+    }
+    if action != "replace" && action != "revert" {
+        fail make_err("invalid_action", "action must be 'replace' or 'revert', got '$action'")
+    }
+    if change_id.trim().is_empty() {
+        fail make_err("change_not_found", "change_id must not be empty")
+    }
+
+    let doc = parse_revisions_doc(xml_bytes)?
+    if doc.ns_errors.len() > 0 {
+        fail make_err(
+            "unsupported_namespace",
+            "refusing to edit: ${std.text.join(doc.ns_errors, "; ")}",
+        )
+    }
+    let paired = pair_raw_revs(doc.raw_revs)
+
+    // First look for an exact change_id match; otherwise allow unambiguous del_id or ins_id match.
+    let target_idx: Option<u64> = .None
+    for i in 0..paired.len() {
+        if paired[i].info.change_id == change_id {
+            target_idx = .Some(i)
+            break
+        }
+    }
+    if target_idx.is_none() {
+        let match_count: u64 = 0
+        for i in 0..paired.len() {
+            let info = paired[i].info
+            let matches_del = !info.del_id.is_empty() && info.del_id == change_id
+            let matches_ins = !info.ins_id.is_empty() && info.ins_id == change_id
+            if matches_del || matches_ins {
+                target_idx = .Some(i)
+                match_count += 1
+            }
+        }
+        if match_count > 1 {
+            fail make_err("ambiguous_change_id", "change_id '$change_id' matches multiple tracked changes")
+        }
+    }
+
+    let idx = match target_idx {
+        .Some(i) => i,
+        .None => fail make_err("change_not_found", "tracked change '$change_id' was not found"),
+    }
+    let target = paired[idx]
+
+    // Ownership gate: agent may only edit or revert its own Track Changes.
+    if target.info.author != author {
+        fail make_err(
+            "author_mismatch",
+            "cannot $action change '${target.info.change_id}' authored by '${target.info.author}' as '$author'",
+        )
+    }
+
+    let patches: Vec<BytePatch> = []
+    let rev_ids: Vec<u64> = []
+    let out_change_id = target.info.change_id.clone()
+
+    if action == "replace" {
+        let after_text = match new_after {
+            .Some(s) => s,
+            .None => fail make_err("missing_new_after", "action 'replace' requires new_after"),
+        }
+        if has_forbidden_edit_char(after_text) {
+            fail make_err("forbidden_control_char", "new_after contains forbidden XML 1.0 control character")
+        }
+        if has_reserved_marker(after_text) {
+            fail make_err("reserved_marker", "new_after contains reserved placeholder marker ('⟦' or '⟧')")
+        }
+        if after_text.is_empty() && target.info.kind == "insert" {
+            fail make_err(
+                "empty_new_after",
+                "new_after must not be empty when replacing a standalone insert; use action 'revert' to remove it",
+            )
+        }
+        if after_text.is_empty() && target.info.kind == "delete" {
+            fail make_err(
+                "no_op_change",
+                "new_after must not be empty when replacing a standalone delete",
+            )
+        }
+        if after_text == target.info.before {
+            fail make_err("no_op_change", "new_after must differ from 'before' text")
+        }
+    }
+
+    // Refuse to splice or unwrap revisions that lie inside or contain protected/foreign content.
+    if target.del_node is .Some(del) {
+        ensure_span_unprotected(xml_bytes, del)?
+    }
+    if target.ins_node is .Some(ins) {
+        ensure_span_unprotected(xml_bytes, ins)?
+    }
+
+    if action == "replace" {
+        let after_text = match new_after {
+            .Some(s) => s,
+            .None => fail make_err("missing_new_after", "action 'replace' requires new_after"),
+        }
+
+        if target.info.kind == "replace" {
+            let .Some(ins) = target.ins_node else {
+                fail make_err("internal_error", "missing <w:ins> node for paired replace")
+            }
+            if after_text.is_empty() {
+                // Convert replace into a pure deletion by removing <w:ins>...</w:ins> only.
+                patches.push(BytePatch { start: ins.xml_start, end: ins.xml_end, replacement: [] })
+                push_id_num(mut rev_ids, target.info.del_id)
+                out_change_id = target.info.del_id.clone()
+            } else {
+                let repl = build_ins_xml(
+                    xml_bytes,
+                    ins.id,
+                    author,
+                    iso_date,
+                    ins.has_first_rpr,
+                    ins.first_rpr_start,
+                    ins.first_rpr_end,
+                    after_text,
+                )
+                patches.push(BytePatch { start: ins.xml_start, end: ins.xml_end, replacement: repl })
+                push_id_num(mut rev_ids, target.info.del_id)
+                push_id_num(mut rev_ids, target.info.ins_id)
+            }
+        } else if target.info.kind == "insert" {
+            let .Some(ins) = target.ins_node else {
+                fail make_err("internal_error", "missing <w:ins> node for insert")
+            }
+            let repl = build_ins_xml(
+                xml_bytes,
+                ins.id,
+                author,
+                iso_date,
+                ins.has_first_rpr,
+                ins.first_rpr_start,
+                ins.first_rpr_end,
+                after_text,
+            )
+            patches.push(BytePatch { start: ins.xml_start, end: ins.xml_end, replacement: repl })
+            push_id_num(mut rev_ids, target.info.ins_id)
+        } else {
+            // Converting pure deletion into a replace: allocate fresh w:id > max w:id (<= MAX_REVISION_ID).
+            let .Some(del) = target.del_node else {
+                fail make_err("internal_error", "missing <w:del> node for delete")
+            }
+            let base_id: u64 = if doc.has_w_id { doc.max_w_id } else { 0 }
+            if doc.w_id_overflow || base_id >= MAX_REVISION_ID {
+                fail make_err(
+                    "id_overflow",
+                    "cannot allocate a fresh revision ID: existing w:id values reach the signed 32-bit ceiling ($MAX_REVISION_ID)",
+                )
+            }
+            let new_id = base_id + 1
+            let new_id_str = "$new_id"
+            let ins_bytes = build_ins_xml(
+                xml_bytes,
+                new_id_str,
+                author,
+                iso_date,
+                del.has_first_rpr,
+                del.first_rpr_start,
+                del.first_rpr_end,
+                after_text,
+            )
+            patches.push(BytePatch { start: del.xml_end, end: del.xml_end, replacement: ins_bytes })
+            push_id_num(mut rev_ids, target.info.del_id)
+            rev_ids.push(new_id)
+            out_change_id = "${target.info.del_id}:$new_id_str"
+        }
+    } else {
+        // action == "revert"
+        if target.info.kind == "insert" {
+            let .Some(ins) = target.ins_node else {
+                fail make_err("internal_error", "missing <w:ins> node for insert")
+            }
+            patches.push(BytePatch { start: ins.xml_start, end: ins.xml_end, replacement: [] })
+        } else {
+            let .Some(del) = target.del_node else {
+                fail make_err("internal_error", "missing <w:del> node for delete/replace")
+            }
+            let unwrapped = if del.is_empty {
+                []
+            } else {
+                unwrap_del_inner(xml_bytes[del.inner_start..del.inner_end])?
+            }
+            patches.push(BytePatch { start: del.xml_start, end: del.xml_end, replacement: unwrapped })
+            if target.ins_node is .Some(ins) {
+                patches.push(BytePatch { start: ins.xml_start, end: ins.xml_end, replacement: [] })
+            }
+        }
+    }
+
+    let spliced = splice_patches(xml_bytes, mut patches)
+    UpdateChangeResult {
+        xml_bytes: spliced,
+        change_id: out_change_id,
+        action: action.clone(),
+        revision_ids: rev_ids,
+        date: iso_date.clone(),
+    }
+}
+
+/// Check whether `pc` and `cc` represent the same logical edit content and author.
+fn pending_content_matches(pc: TrackedChangeInfo, cc: TrackedChangeInfo, filter_author: str) -> bool {
+    let author_ok = if !filter_author.is_empty() {
+        cc.author == filter_author
+    } else {
+        cc.author == pc.author
+    }
+    author_ok &&
+    cc.kind == pc.kind &&
+    cc.before == pc.before &&
+    cc.after == pc.after
+}
+
+/// Find and consume an unconsumed open change in `cur_changes` matching `pc` under `id_tier`:
+/// - `0`: matching `(author, kind, before, after)` AND exact `del_id`/`ins_id`
+/// - `1`: matching `(author, kind, before, after)` AND matching non-empty `del_id` or `ins_id`
+/// - `2`: matching `(author, kind, before, after)` regardless of ID (handles renumbered IDs)
+fn find_pending_match(
+    pc: TrackedChangeInfo,
+    cur_changes: Vec<PairedChange>,
+    consumed: Vec<bool>,
+    filter_author: str,
+    id_tier: u64,
+) -> Option<u64> {
+    for i in 0..cur_changes.len() {
+        if consumed[i] {
+            continue
+        }
+        let cc = cur_changes[i].info
+        if !pending_content_matches(pc, cc, filter_author) {
+            continue
+        }
+        let id_ok = if id_tier == 0 {
+            cc.del_id == pc.del_id && cc.ins_id == pc.ins_id
+        } else if id_tier == 1 {
+            (!pc.del_id.is_empty() && cc.del_id == pc.del_id) ||
+            (!pc.ins_id.is_empty() && cc.ins_id == pc.ins_id)
+        } else {
+            true
+        }
+        if id_ok {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Classify a non-pending replace change against one paragraph's visible text.
+fn classify_replace_in_text(text: str, before: str, after: str) -> Option<str> {
+    let has_after = !after.is_empty() && text.contains(after)
+    let has_before = !before.is_empty() && text.contains(before)
+    if has_after && !has_before {
+        return .Some("accepted")
+    }
+    if has_before && !has_after {
+        return .Some("rejected")
+    }
+    if has_after && has_before {
+        if after.contains(before) && !before.contains(after) {
+            return .Some("accepted")
+        }
+        if before.contains(after) && !after.contains(before) {
+            return .Some("rejected")
+        }
+    }
+    .None
+}
+
+/// Determine whether `needle` appears in `target_idx` or neighboring paragraphs (`±3`).
+fn appears_near_paragraph(texts: Vec<str>, target_idx: u64, needle: str) -> bool {
+    if needle.is_empty() || texts.len() == 0 {
+        return false
+    }
+    if target_idx < texts.len() && texts[target_idx].contains(needle) {
+        return true
+    }
+    for d in 1..=3 {
+        if target_idx >= d {
+            let lo = target_idx - d
+            if lo < texts.len() && texts[lo].contains(needle) {
+                return true
+            }
+        }
+        let hi = target_idx + d
+        if hi < texts.len() && texts[hi].contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+/// Classify one non-pending change by inspecting the target paragraph and neighbors (`±3`).
+fn classify_disposition(pc: TrackedChangeInfo, cur_texts: Vec<str>) -> str {
+    if pc.after.is_empty() {
+        // Pure deletion: accepted if `before` is absent, rejected if still present.
+        return if appears_near_paragraph(cur_texts, pc.paragraph_index, pc.before) {
+            "rejected"
+        } else {
+            "accepted"
+        }
+    }
+    if pc.before.is_empty() {
+        // Pure insertion: accepted if `after` is present, else rejected.
+        return if appears_near_paragraph(cur_texts, pc.paragraph_index, pc.after) {
+            "accepted"
+        } else {
+            "rejected"
+        }
+    }
+
+    // Replace: check corresponding paragraph first, then neighboring paragraphs for shifts.
+    if pc.paragraph_index < cur_texts.len() {
+        if classify_replace_in_text(cur_texts[pc.paragraph_index], pc.before, pc.after) is .Some(s) {
+            return s
+        }
+    }
+    for d in 1..=3 {
+        if pc.paragraph_index >= d {
+            let lo = pc.paragraph_index - d
+            if lo < cur_texts.len() {
+                if classify_replace_in_text(cur_texts[lo], pc.before, pc.after) is .Some(s) {
+                    return s
+                }
+            }
+        }
+        let hi = pc.paragraph_index + d
+        if hi < cur_texts.len() {
+            if classify_replace_in_text(cur_texts[hi], pc.before, pc.after) is .Some(s) {
+                return s
+            }
+        }
+    }
+    "modified"
+}
+
+/// Compare previous tracked changes by `agent_author` (or all authors if empty) against `cur_xml`
+/// to classify each as `"pending"`, `"accepted"`, `"rejected"`, or `"modified"`.
+pub fn compare_change_dispositions(
+    prev_xml: [u8],
+    cur_xml: [u8],
+    agent_author: str,
+) -> Vec<ChangeDisposition> fails { RevisionError } {
+    let prev_doc = parse_revisions_doc(prev_xml)?
+    let cur_doc = parse_revisions_doc(cur_xml)?
+    let prev_changes = pair_raw_revs(prev_doc.raw_revs)
+    let cur_changes = pair_raw_revs(cur_doc.raw_revs)
+
+    let filtered: Vec<TrackedChangeInfo> = []
+    for i in 0..prev_changes.len() {
+        let pc = prev_changes[i].info
+        if !agent_author.is_empty() && pc.author != agent_author {
+            continue
+        }
+        filtered.push(pc.clone())
+    }
+
+    let consumed: Vec<bool> = []
+    for _j in 0..cur_changes.len() {
+        consumed.push(false)
+    }
+    let is_pending: Vec<bool> = []
+    for _i in 0..filtered.len() {
+        is_pending.push(false)
+    }
+
+    let is_modified_open: Vec<bool> = []
+    for _i in 0..filtered.len() {
+        is_modified_open.push(false)
+    }
+
+    // Match 1:1 across three priority passes so ID-preserving open edits are never stolen by
+    // accepted duplicate edits with identical content.
+    for tier in 0..3 {
+        for i in 0..filtered.len() {
+            if is_pending[i] {
+                continue
+            }
+            if find_pending_match(filtered[i], cur_changes, consumed, agent_author, tier) is .Some(j) {
+                consumed[j] = true
+                is_pending[i] = true
+            }
+        }
+    }
+
+    // Fourth pass: match still-open changes whose ID, author, and kind match but whose text was edited -> "modified".
+    for i in 0..filtered.len() {
+        if is_pending[i] {
+            continue
+        }
+        let pc = filtered[i]
+        for j in 0..cur_changes.len() {
+            if consumed[j] {
+                continue
+            }
+            let cc = cur_changes[j].info
+            let author_ok = if !agent_author.is_empty() {
+                cc.author == agent_author
+            } else {
+                cc.author == pc.author
+            }
+            let id_match = (!pc.del_id.is_empty() && cc.del_id == pc.del_id) ||
+                           (!pc.ins_id.is_empty() && cc.ins_id == pc.ins_id)
+            if author_ok && cc.kind == pc.kind && id_match {
+                consumed[j] = true
+                is_modified_open[i] = true
+                break
+            }
+        }
+    }
+
+    let out: Vec<ChangeDisposition> = []
+    for i in 0..filtered.len() {
+        let pc = filtered[i]
+        let status = if is_pending[i] {
+            "pending"
+        } else if is_modified_open[i] {
+            "modified"
+        } else {
+            classify_disposition(pc, cur_doc.paragraph_texts)
+        }
+        out.push(ChangeDisposition {
+            change_id: pc.change_id.clone(),
+            paragraph_index: pc.paragraph_index,
+            author: pc.author.clone(),
+            before: pc.before.clone(),
+            after: pc.after.clone(),
+            status,
+        })
+    }
+    out
+}

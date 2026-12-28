@@ -1,0 +1,1054 @@
+/// Pure `.docx` Track Changes extractor using `pkg/zip` and `pkg/xml`.
+namespace docx_diff_ui
+
+/// Kind of suggested Track Change extracted from `word/document.xml`.
+@derive(Eq, Show, Copy)
+pub enum ChangeKind {
+    Replace
+    Delete
+    Insert
+}
+
+/// Short uppercase badge text for a change kind.
+pub fn ChangeKind.badge(k: ChangeKind) -> str {
+    match k {
+        ChangeKind.Replace => "REPLACE"
+        ChangeKind.Delete => "DEL"
+        ChangeKind.Insert => "INS"
+    }
+}
+
+/// A single extracted Track Change with paragraph context.
+pub struct Change {
+    pub kind: ChangeKind
+    pub paragraph_index: u64
+    pub author: str
+    pub date: str
+    pub del_id: str
+    pub ins_id: str
+    pub before: str
+    pub after: str
+    pub context_before: str
+    pub context_after: str
+}
+
+/// Result of extracting Track Changes from a WordprocessingML document part.
+pub struct ExtractReport {
+    pub changes: Vec<Change>
+    pub unsupported_revisions: u64 = 0
+}
+
+/// Errors returned when extracting Track Changes from a `.docx` package.
+pub enum ExtractError {
+    Zip(zip.Error)
+    Xml { part: str, err: xml.Error }
+    StrictOoxml
+    MissingMainPart { target: str }
+}
+
+priv const OFFICE_DOC_REL: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"
+priv const STRICT_OOXML_PREFIX: str = "http://purl.oclc.org/ooxml/"
+priv const DEFAULT_DOC_PART: str = "word/document.xml"
+
+priv const CONTEXT_LIMIT: u64 = 96
+
+@derive(Copy, Eq)
+priv enum SegKind {
+    Text
+    Del
+    Ins
+    /// Unrevised non-text content (footnote refs, drawings, equations, symbols)
+    /// that must never coalesce or pair revisions across it.
+    Barrier
+}
+
+/// Non-empty placeholder text so barrier segments survive `coalesce_segs`.
+priv const BARRIER_TEXT: str = "\u{fffc}"
+
+@derive(Copy, Eq)
+priv enum RevTag {
+    Del
+    Ins
+    MoveFrom
+    MoveTo
+}
+
+priv struct ActiveRev {
+    tag: RevTag
+    id: str = ""
+    author: str = ""
+    date: str = ""
+}
+
+priv struct Seg {
+    kind: SegKind
+    id: str = ""
+    author: str = ""
+    date: str = ""
+    text: str = ""
+}
+
+priv struct ParaState {
+    para_index: u64
+    segs: Vec<Seg>
+    rev_stack: Vec<ActiveRev>
+    props_depth: u64
+    p_pr_depth: u64
+    r_pr_depth: u64
+    num_pr_depth: u64
+    text_depth: u64
+    del_text_depth: u64
+}
+
+priv fn bytes_eq(a: [u8], s: str) -> bool {
+    if a.len() != s.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != s.byte(i) { return false }
+    }
+    true
+}
+
+priv fn bytes_eq_local(q: [u8], want: str) -> bool {
+    let start: u64 = 0
+    for i in 0..q.len() {
+        if q[i] == ':' {
+            start = i + 1
+        }
+    }
+    if q.len() - start != want.len() { return false }
+    for i in 0..want.len() {
+        if q[start + i] != want.byte(i) { return false }
+    }
+    true
+}
+
+priv fn starts_with(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if s.byte(i) != prefix.byte(i) { return false }
+    }
+    true
+}
+
+priv fn normalize_opc_target(raw: str) -> str {
+    let start: u64 = 0
+    while start < raw.len() {
+        if raw.byte(start) == '/' {
+            start += 1
+        } else if start + 1 < raw.len() && raw.byte(start) == '.' && raw.byte(start + 1) == '/' {
+            start += 2
+        } else {
+            break
+        }
+    }
+    raw[start..raw.len()].clone()
+}
+
+priv fn is_qname(tok: xml.Token, buf: [u8], want: str) -> bool {
+    bytes_eq(tok.qualified(buf), want)
+}
+
+priv fn attr_q(tok: xml.Token, buf: [u8], qualified: str) -> str {
+    match tok.attr_qualified(buf, qualified) {
+        .Some(a) => a.value(buf)
+        .None => ""
+    }
+}
+
+priv fn rev_date(tok: xml.Token, buf: [u8]) -> str {
+    let utc = attr_q(tok, buf, "w16du:dateUtc")
+    if utc != "" { return utc }
+    attr_q(tok, buf, "w:date")
+}
+
+priv fn is_unsupported_pr_change(tok: xml.Token, buf: [u8]) -> bool {
+    is_qname(tok, buf, "w:rPrChange")
+        || is_qname(tok, buf, "w:pPrChange")
+        || is_qname(tok, buf, "w:tblPrChange")
+        || is_qname(tok, buf, "w:tblPrExChange")
+        || is_qname(tok, buf, "w:tblGridChange")
+        || is_qname(tok, buf, "w:trPrChange")
+        || is_qname(tok, buf, "w:tcPrChange")
+        || is_qname(tok, buf, "w:sectPrChange")
+        || is_qname(tok, buf, "w:numberingChange")
+        || is_qname(tok, buf, "w:cellIns")
+        || is_qname(tok, buf, "w:cellDel")
+        || is_qname(tok, buf, "w:cellMerge")
+}
+
+priv fn is_xmlns_attr(a: xml.Attribute, buf: [u8]) -> bool {
+    let q = a.qualified(buf)
+    bytes_eq(q, "xmlns") || (q.len() > 6 && bytes_eq(q[0..6], "xmlns:"))
+}
+
+priv fn has_strict_xmlns(tok: xml.Token, buf: [u8]) -> bool {
+    if tok.attr_count == 0 { return false }
+    let it = tok.attrs(buf)
+    while it.next(buf) is .Some(a) {
+        if is_xmlns_attr(a, buf) && starts_with(a.value(buf), STRICT_OOXML_PREFIX) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn reject_strict_ooxml_xml(xml_bytes: [u8], part: str) fails { ExtractError } {
+    let sc = xml.Scanner.new()
+    sc.push(xml_bytes)
+    sc.finish()
+    loop {
+        let ev = sc.next() catch {
+            err => fail ExtractError.Xml { part: part.clone(), err }
+        }
+        match ev {
+            .Token { token } => {
+                let buf = sc.buffer()
+                match token.kind {
+                    .StartTag | .EmptyTag => {
+                        if has_strict_xmlns(token, buf) {
+                            fail ExtractError.StrictOoxml
+                        }
+                    }
+                    .EndTag | .Text | .Cdata | .Comment | .Pi | .Declaration => {}
+                }
+            }
+            .NeedMore => fail ExtractError.Xml { part: part.clone(), err: xml.Error.Truncated { at: sc.offset() } }
+            .Eof => break,
+        }
+    }
+}
+
+priv fn is_ins_or_del(tok: xml.Token, buf: [u8]) -> bool {
+    is_qname(tok, buf, "w:ins") || is_qname(tok, buf, "w:del")
+}
+
+priv fn is_props_tag(tok: xml.Token, buf: [u8]) -> bool {
+    is_qname(tok, buf, "w:pPr")
+        || is_qname(tok, buf, "w:rPr")
+        || is_qname(tok, buf, "m:ctrlPr")
+}
+
+priv fn is_text_tag(tok: xml.Token, buf: [u8]) -> bool {
+    is_qname(tok, buf, "w:t") || is_qname(tok, buf, "m:t")
+}
+
+priv fn is_barrier_tag(tok: xml.Token, buf: [u8]) -> bool {
+    is_qname(tok, buf, "w:footnoteReference")
+        || is_qname(tok, buf, "w:endnoteReference")
+        || is_qname(tok, buf, "w:drawing")
+        || is_qname(tok, buf, "w:pict")
+        || is_qname(tok, buf, "w:sym")
+        || is_qname(tok, buf, "w:noBreakHyphen")
+        || is_qname(tok, buf, "m:oMath")
+}
+
+priv fn push_barrier_seg(mut segs: Vec<Seg>) {
+    if segs.len() > 0 && segs[segs.len() - 1].kind is SegKind.Barrier { return }
+    segs.push(Seg { kind: .Barrier, text: BARRIER_TEXT })
+}
+
+priv fn is_nested_p_container(tok: xml.Token, buf: [u8]) -> bool {
+    is_qname(tok, buf, "w:drawing")
+        || is_qname(tok, buf, "w:pict")
+        || is_qname(tok, buf, "w:txbxContent")
+        || is_qname(tok, buf, "v:textbox")
+}
+
+priv fn rev_tag_for(tok: xml.Token, buf: [u8]) -> Option<RevTag> {
+    if is_qname(tok, buf, "w:del") { return .Some(.Del) }
+    if is_qname(tok, buf, "w:ins") { return .Some(.Ins) }
+    if is_qname(tok, buf, "w:moveFrom") { return .Some(.MoveFrom) }
+    if is_qname(tok, buf, "w:moveTo") { return .Some(.MoveTo) }
+    .None
+}
+
+priv fn seg_kind_of(tag: RevTag) -> SegKind {
+    match tag {
+        RevTag.Del | RevTag.MoveFrom => .Del
+        RevTag.Ins | RevTag.MoveTo => .Ins
+    }
+}
+
+/// True when `s` consists only of ASCII whitespace and/or NBSP (`U+00A0`).
+priv fn is_blank(s: str) -> bool {
+    s.replace("\u{00a0}", "").trim().len() == 0
+}
+
+priv fn authors_match(a: str, b: str) -> bool {
+    a == b || a == "" || b == ""
+}
+
+priv fn append_id(mut dst: str, id: str) {
+    if id == "" { return }
+    if dst == "" {
+        dst.push(id)
+        return
+    }
+    // Avoid duplicating an already-recorded ID in comma-separated list.
+    let start: u64 = 0
+    while start <= dst.len() {
+        let end = start
+        while end < dst.len() && dst.byte(end) != ',' {
+            end += 1
+        }
+        if dst[start..end] == id { return }
+        start = end + 1
+    }
+    dst.push(",")
+    dst.push(id)
+}
+
+priv fn append_cdata(mut dst: str, raw: [u8]) {
+    if raw.len() == 0 { return }
+    let s = std.text.from_utf8_slice(raw) catch {
+        std.Malformed { .. } => {
+            dst.push("")
+            return
+        }
+    }
+    dst.push(s)
+}
+
+priv fn trim_context_tail(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let raw_start = s.len() - max_bytes
+    let start = raw_start
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1
+    }
+    let slice = s[start..s.len()]
+    let out = "…"
+    out.push(slice)
+    out
+}
+
+priv fn trim_context_head(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let end = s.floor_char_boundary(max_bytes)
+    let out = s[0..end].clone()
+    out.push("…")
+    out
+}
+
+/// Renders whitespace-only non-empty strings with visible markers
+/// (`·` space, `°` NBSP, `⇥` tab, `¶` line break).
+pub fn format_visible(s: str) -> str {
+    if s.len() == 0 || !is_blank(s) { return s.clone() }
+    s.replace("\r\n", "¶")
+        .replace("\n", "¶")
+        .replace("\r", "¶")
+        .replace("\t", "⇥")
+        .replace(" ", "·")
+        .replace("\u{00a0}", "°")
+}
+
+/// Returns a compact single-line summary for list rows.
+pub fn preview_summary(c: Change, max_bytes: u64) -> str {
+    let raw = match c.kind {
+        ChangeKind.Replace => {
+            let s = format_visible(c.before)
+            s.push(" -> ")
+            s.push(format_visible(c.after))
+            s
+        }
+        ChangeKind.Delete => format_visible(c.before)
+        ChangeKind.Insert => format_visible(c.after)
+    }
+    let flat = raw.replace("\n", " ").replace("\r", "").replace("\t", " ").trim()
+    if flat.len() == 0 { return "(empty)" }
+    if flat.len() <= max_bytes { return flat }
+    let end = flat.floor_char_boundary(max_bytes)
+    let out = flat[0..end].clone()
+    out.push("…")
+    out
+}
+
+priv fn collect_context_before(segs: [Seg], stop_idx: u64) -> str {
+    let acc = ""
+    for i in 0..stop_idx {
+        let seg = segs[i]
+        match seg.kind {
+            SegKind.Text | SegKind.Ins => acc.push(seg.text)
+            SegKind.Del | SegKind.Barrier => {}
+        }
+    }
+    trim_context_tail(acc, CONTEXT_LIMIT)
+}
+
+priv fn collect_context_after(segs: [Seg], start_idx: u64) -> str {
+    let acc = ""
+    for i in start_idx..segs.len() {
+        let seg = segs[i]
+        match seg.kind {
+            SegKind.Text | SegKind.Ins => acc.push(seg.text)
+            SegKind.Del | SegKind.Barrier => {}
+        }
+    }
+    trim_context_head(acc, CONTEXT_LIMIT)
+}
+
+priv fn coalesce_segs(segs: [Seg]) -> Vec<Seg> {
+    let out: Vec<Seg> = []
+    for i in 0..segs.len() {
+        let seg = segs[i]
+        if seg.text == "" { continue }
+        if out.len() > 0 {
+            let prev_kind = out[out.len() - 1].kind
+            let prev_author = out[out.len() - 1].author
+            let same_text = prev_kind is SegKind.Text && seg.kind is SegKind.Text
+            let is_rev = prev_kind is SegKind.Del || prev_kind is SegKind.Ins
+            let same_rev = is_rev && prev_kind == seg.kind && prev_author == seg.author
+            if same_text || same_rev {
+                let last = out.pop() catch { NotFound => continue }
+                last.text.push(seg.text)
+                if same_rev {
+                    append_id(mut last.id, seg.id)
+                    if last.date == "" && seg.date != "" {
+                        last.date = seg.date.clone()
+                    }
+                }
+                out.push(move last)
+                continue
+            }
+        }
+        out.push(Seg {
+            kind: seg.kind
+            id: seg.id.clone()
+            author: seg.author.clone()
+            date: seg.date.clone()
+            text: seg.text.clone()
+        })
+    }
+    out
+}
+
+priv fn flush_paragraph(para_idx: u64, raw_segs: [Seg], mut out: Vec<Change>) {
+    let merged = coalesce_segs(raw_segs)
+    let segs = merged.view_of()
+    let i: u64 = 0
+    while i < segs.len() {
+        let cur = segs[i]
+        match cur.kind {
+            SegKind.Text | SegKind.Barrier => { i += 1 }
+            SegKind.Del => {
+                if i + 1 < segs.len()
+                    && segs[i + 1].kind is SegKind.Ins
+                    && authors_match(cur.author, segs[i + 1].author)
+                {
+                    let ins = segs[i + 1]
+                    let author = if cur.author != "" { cur.author.clone() } else { ins.author.clone() }
+                    let date = if cur.date != "" { cur.date.clone() } else { ins.date.clone() }
+                    out.push(Change {
+                        kind: .Replace
+                        paragraph_index: para_idx
+                        author
+                        date
+                        del_id: cur.id.clone()
+                        ins_id: ins.id.clone()
+                        before: cur.text.clone()
+                        after: ins.text.clone()
+                        context_before: collect_context_before(segs, i)
+                        context_after: collect_context_after(segs, i + 2)
+                    })
+                    i += 2
+                } else {
+                    out.push(Change {
+                        kind: .Delete
+                        paragraph_index: para_idx
+                        author: cur.author.clone()
+                        date: cur.date.clone()
+                        del_id: cur.id.clone()
+                        ins_id: ""
+                        before: cur.text.clone()
+                        after: ""
+                        context_before: collect_context_before(segs, i)
+                        context_after: collect_context_after(segs, i + 1)
+                    })
+                    i += 1
+                }
+            }
+            SegKind.Ins => {
+                // In `ins X, del Y, ins Z`, Y belongs with Z (del-then-ins is the
+                // canonical replacement order), so X stays a standalone insert.
+                let del_prefers_next = i + 2 < segs.len()
+                    && segs[i + 1].kind is SegKind.Del
+                    && segs[i + 2].kind is SegKind.Ins
+                    && authors_match(segs[i + 1].author, segs[i + 2].author)
+                if i + 1 < segs.len()
+                    && segs[i + 1].kind is SegKind.Del
+                    && authors_match(cur.author, segs[i + 1].author)
+                    && !del_prefers_next
+                {
+                    let del = segs[i + 1]
+                    let author = if cur.author != "" { cur.author.clone() } else { del.author.clone() }
+                    let date = if cur.date != "" { cur.date.clone() } else { del.date.clone() }
+                    out.push(Change {
+                        kind: .Replace
+                        paragraph_index: para_idx
+                        author
+                        date
+                        del_id: del.id.clone()
+                        ins_id: cur.id.clone()
+                        before: del.text.clone()
+                        after: cur.text.clone()
+                        context_before: collect_context_before(segs, i)
+                        context_after: collect_context_after(segs, i + 2)
+                    })
+                    i += 2
+                } else {
+                    out.push(Change {
+                        kind: .Insert
+                        paragraph_index: para_idx
+                        author: cur.author.clone()
+                        date: cur.date.clone()
+                        del_id: ""
+                        ins_id: cur.id.clone()
+                        before: ""
+                        after: cur.text.clone()
+                        context_before: collect_context_before(segs, i)
+                        context_after: collect_context_after(segs, i + 1)
+                    })
+                    i += 1
+                }
+            }
+        }
+    }
+}
+
+priv fn append_decoded(mut dst: str, raw: [u8]) {
+    if raw.len() == 0 { return }
+    let decoded = xml.decode(raw)
+    dst.push(decoded)
+}
+
+priv fn push_text_seg(mut segs: Vec<Seg>, text: str) {
+    if text == "" { return }
+    if segs.len() > 0 && segs[segs.len() - 1].kind is SegKind.Text {
+        let last = segs.pop() catch { NotFound => return }
+        last.text.push(text)
+        segs.push(move last)
+        return
+    }
+    segs.push(Seg { kind: .Text, text: text.clone() })
+}
+
+priv fn push_active_text(mut segs: Vec<Seg>, rev_stack: [ActiveRev], text: str) {
+    if text == "" { return }
+    if rev_stack.len() == 0 {
+        push_text_seg(mut segs, text)
+        return
+    }
+    let top = rev_stack[rev_stack.len() - 1]
+    let kind = seg_kind_of(top.tag)
+    if segs.len() > 0 {
+        let prev = segs[segs.len() - 1]
+        if prev.kind == kind && prev.id == top.id && prev.author == top.author && prev.date == top.date {
+            let last = segs.pop() catch { NotFound => return }
+            last.text.push(text)
+            segs.push(move last)
+            return
+        }
+    }
+    segs.push(Seg {
+        kind
+        id: top.id.clone()
+        author: top.author.clone()
+        date: top.date.clone()
+        text: text.clone()
+    })
+}
+
+priv fn pop_matching_rev(mut rev_stack: Vec<ActiveRev>, tag: RevTag) {
+    if rev_stack.len() == 0 { return }
+    let idx = rev_stack.len()
+    while idx > 0 {
+        idx -= 1
+        if rev_stack[idx].tag == tag {
+            while rev_stack.len() > idx {
+                let _ = rev_stack.pop() catch { NotFound => return }
+            }
+            return
+        }
+    }
+}
+
+priv fn resolve_main_part(rels_bytes: [u8]) -> str fails { ExtractError } {
+    let sc = xml.Scanner.new()
+    sc.push(rels_bytes)
+    sc.finish()
+
+    let main_target = ""
+    loop {
+        let ev = sc.next() catch {
+            err => fail ExtractError.Xml { part: "_rels/.rels", err }
+        }
+        match ev {
+            .Token { token } => {
+                let buf = sc.buffer()
+                match token.kind {
+                    .StartTag | .EmptyTag => {
+                        let q = token.qualified(buf)
+                        if bytes_eq_local(q, "Relationships") {
+                            let ns = attr_q(token, buf, "xmlns")
+                            if starts_with(ns, STRICT_OOXML_PREFIX) {
+                                fail ExtractError.StrictOoxml
+                            }
+                        } else if bytes_eq_local(q, "Relationship") {
+                            let rel_type = attr_q(token, buf, "Type")
+                            if starts_with(rel_type, STRICT_OOXML_PREFIX) {
+                                fail ExtractError.StrictOoxml
+                            }
+                            if rel_type == OFFICE_DOC_REL && attr_q(token, buf, "TargetMode") != "External" {
+                                let target = normalize_opc_target(attr_q(token, buf, "Target"))
+                                if target != "" && main_target == "" {
+                                    main_target = target
+                                }
+                            }
+                        }
+                    }
+                    .EndTag | .Text | .Cdata | .Comment | .Pi | .Declaration => {}
+                }
+            }
+            .NeedMore => fail ExtractError.Xml { part: "_rels/.rels", err: xml.Error.Truncated { at: sc.offset() } }
+            .Eof => break,
+        }
+    }
+
+    if main_target == "" {
+        fail ExtractError.MissingMainPart { target: "officeDocument relationship in _rels/.rels" }
+    }
+    main_target
+}
+
+/// Extracts all Track Changes (`<w:del>`, `<w:ins>`, `<w:moveFrom>`, `<w:moveTo>`)
+/// and counts unsupported formatting/structural revisions from document XML bytes.
+pub fn extract_report_from_xml(xml_bytes: [u8]) -> ExtractReport fails { xml.Error } {
+    let sc = xml.Scanner.new()
+    sc.push(xml_bytes)
+    sc.finish()
+
+    let changes: Vec<Change> = []
+    let unsupported_revisions: u64 = 0
+    let segs: Vec<Seg> = []
+    let rev_stack: Vec<ActiveRev> = []
+    let para_stack: Vec<ParaState> = []
+
+    let body_depth: u64 = 0
+    let body_inner_depth: u64 = 0
+    let fallback_depth: u64 = 0
+    let nested_p_container_depth: u64 = 0
+    let tr_pr_depth: u64 = 0
+    let pr_change_depth: u64 = 0
+
+    let next_para: u64 = 0
+    let para_depth: u64 = 0
+    let para_index: u64 = 0
+    let props_depth: u64 = 0
+    let p_pr_depth: u64 = 0
+    let r_pr_depth: u64 = 0
+    let num_pr_depth: u64 = 0
+
+    let text_depth: u64 = 0 // inside <w:t>
+    let del_text_depth: u64 = 0 // inside <w:delText>
+
+    loop {
+        match sc.next()? {
+            .Token { token } => {
+                let buf = sc.buffer()
+                match token.kind {
+                    .StartTag => {
+                        if fallback_depth > 0 {
+                            if is_qname(token, buf, "mc:Fallback") {
+                                fallback_depth += 1
+                            }
+                            continue
+                        }
+                        if is_qname(token, buf, "mc:Fallback") {
+                            fallback_depth = 1
+                            continue
+                        }
+
+                        if body_depth == 0 {
+                            if is_qname(token, buf, "w:body") {
+                                body_depth = 1
+                                body_inner_depth = 0
+                            }
+                            continue
+                        }
+
+                        let is_direct_body_child = body_depth == 1 && body_inner_depth == 0
+                        if is_qname(token, buf, "w:body") {
+                            body_depth += 1
+                        } else {
+                            body_inner_depth += 1
+                        }
+
+                        if is_nested_p_container(token, buf) {
+                            nested_p_container_depth += 1
+                        }
+
+                        if is_unsupported_pr_change(token, buf) {
+                            if pr_change_depth == 0 {
+                                unsupported_revisions += 1
+                            }
+                            pr_change_depth += 1
+                        } else if is_qname(token, buf, "w:trPr") {
+                            tr_pr_depth += 1
+                        } else if is_qname(token, buf, "w:numPr") {
+                            num_pr_depth += 1
+                        } else if pr_change_depth == 0 && (
+                            (tr_pr_depth > 0 && is_ins_or_del(token, buf))
+                            || (num_pr_depth > 0 && is_qname(token, buf, "w:ins"))
+                        ) {
+                            unsupported_revisions += 1
+                        }
+
+                        if is_qname(token, buf, "w:p") {
+                            if nested_p_container_depth > 0 {
+                                if para_depth > 0 {
+                                    para_stack.push(ParaState {
+                                        para_index
+                                        segs: move segs
+                                        rev_stack: move rev_stack
+                                        props_depth
+                                        p_pr_depth
+                                        r_pr_depth
+                                        num_pr_depth
+                                        text_depth
+                                        del_text_depth
+                                    })
+                                    segs = []
+                                    rev_stack = []
+                                    props_depth = 0
+                                    p_pr_depth = 0
+                                    r_pr_depth = 0
+                                    num_pr_depth = 0
+                                    text_depth = 0
+                                    del_text_depth = 0
+                                } else {
+                                    para_index = if next_para > 0 { next_para - 1 } else { 0 }
+                                    segs.clear()
+                                    rev_stack.clear()
+                                    props_depth = 0
+                                    p_pr_depth = 0
+                                    r_pr_depth = 0
+                                    num_pr_depth = 0
+                                    text_depth = 0
+                                    del_text_depth = 0
+                                }
+                                para_depth += 1
+                            } else if para_depth == 0 {
+                                if is_direct_body_child {
+                                    para_index = next_para
+                                    next_para += 1
+                                } else {
+                                    para_index = if next_para > 0 { next_para - 1 } else { 0 }
+                                }
+                                segs.clear()
+                                rev_stack.clear()
+                                props_depth = 0
+                                p_pr_depth = 0
+                                r_pr_depth = 0
+                                num_pr_depth = 0
+                                text_depth = 0
+                                del_text_depth = 0
+                                para_depth = 1
+                            } else {
+                                para_stack.push(ParaState {
+                                    para_index
+                                    segs: move segs
+                                    rev_stack: move rev_stack
+                                    props_depth
+                                    p_pr_depth
+                                    r_pr_depth
+                                    num_pr_depth
+                                    text_depth
+                                    del_text_depth
+                                })
+                                segs = []
+                                rev_stack = []
+                                props_depth = 0
+                                p_pr_depth = 0
+                                r_pr_depth = 0
+                                num_pr_depth = 0
+                                text_depth = 0
+                                del_text_depth = 0
+                                para_depth += 1
+                            }
+                        } else if para_depth > 0 {
+                            if is_props_tag(token, buf) {
+                                props_depth += 1
+                                if is_qname(token, buf, "w:pPr") {
+                                    p_pr_depth += 1
+                                } else if is_qname(token, buf, "w:rPr") {
+                                    r_pr_depth += 1
+                                }
+                            } else if props_depth > 0 {
+                                if pr_change_depth == 0 && p_pr_depth > 0 && r_pr_depth > 0 && is_ins_or_del(token, buf) {
+                                    unsupported_revisions += 1
+                                }
+                            } else if pr_change_depth == 0 {
+                                match rev_tag_for(token, buf) {
+                                    .Some(tag) => {
+                                        rev_stack.push(ActiveRev {
+                                            tag
+                                            id: attr_q(token, buf, "w:id")
+                                            author: attr_q(token, buf, "w:author")
+                                            date: rev_date(token, buf)
+                                        })
+                                    }
+                                    .None => {
+                                        if is_text_tag(token, buf) {
+                                            text_depth += 1
+                                        } else if is_qname(token, buf, "w:delText") {
+                                            del_text_depth += 1
+                                        } else if rev_stack.len() == 0 && is_barrier_tag(token, buf) {
+                                            push_barrier_seg(mut segs)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .EmptyTag => {
+                        if fallback_depth > 0 { continue }
+                        if body_depth == 0 { continue }
+
+                        if pr_change_depth == 0 {
+                            if is_unsupported_pr_change(token, buf) {
+                                unsupported_revisions += 1
+                                continue
+                            }
+                            let is_para_mark_rev = para_depth > 0 && p_pr_depth > 0 && r_pr_depth > 0
+                            let is_num_pr_ins = num_pr_depth > 0 && is_qname(token, buf, "w:ins")
+                            if (is_ins_or_del(token, buf) && (is_para_mark_rev || tr_pr_depth > 0)) || is_num_pr_ins {
+                                unsupported_revisions += 1
+                                continue
+                            }
+                        }
+
+                        let is_direct_body_child = body_depth == 1 && body_inner_depth == 0
+                        if is_direct_body_child && nested_p_container_depth == 0 && para_depth == 0 && is_qname(token, buf, "w:p") {
+                            next_para += 1
+                        } else if para_depth > 0 && props_depth == 0 {
+                            if is_qname(token, buf, "w:tab") {
+                                push_active_text(mut segs, rev_stack.view_of(), "\t")
+                            } else if is_qname(token, buf, "w:br") || is_qname(token, buf, "w:cr") {
+                                push_active_text(mut segs, rev_stack.view_of(), "\n")
+                            } else if rev_stack.len() == 0 && is_barrier_tag(token, buf) {
+                                push_barrier_seg(mut segs)
+                            }
+                        }
+                    }
+                    .EndTag => {
+                        if fallback_depth > 0 {
+                            if is_qname(token, buf, "mc:Fallback") {
+                                fallback_depth -= 1
+                            }
+                            continue
+                        }
+                        if body_depth == 0 { continue }
+
+                        if is_unsupported_pr_change(token, buf) && pr_change_depth > 0 {
+                            pr_change_depth -= 1
+                        } else if is_qname(token, buf, "w:trPr") && tr_pr_depth > 0 {
+                            tr_pr_depth -= 1
+                        } else if is_qname(token, buf, "w:numPr") && num_pr_depth > 0 {
+                            num_pr_depth -= 1
+                        }
+
+                        if para_depth > 0 {
+                            if is_text_tag(token, buf) && text_depth > 0 {
+                                text_depth -= 1
+                            } else if is_qname(token, buf, "w:delText") && del_text_depth > 0 {
+                                del_text_depth -= 1
+                            } else if is_props_tag(token, buf) && props_depth > 0 {
+                                props_depth -= 1
+                                if is_qname(token, buf, "w:pPr") && p_pr_depth > 0 {
+                                    p_pr_depth -= 1
+                                } else if is_qname(token, buf, "w:rPr") && r_pr_depth > 0 {
+                                    r_pr_depth -= 1
+                                }
+                            } else if props_depth == 0 && rev_tag_for(token, buf) is .Some(tag) {
+                                pop_matching_rev(mut rev_stack, tag)
+                            } else if is_qname(token, buf, "w:p") {
+                                flush_paragraph(para_index, segs.view_of(), mut changes)
+                                para_depth -= 1
+                                if para_stack.len() > 0 {
+                                    let prev = para_stack.pop() catch { NotFound => continue }
+                                    para_index = prev.para_index
+                                    segs = move prev.segs
+                                    rev_stack = move prev.rev_stack
+                                    props_depth = prev.props_depth
+                                    p_pr_depth = prev.p_pr_depth
+                                    r_pr_depth = prev.r_pr_depth
+                                    num_pr_depth = prev.num_pr_depth
+                                    text_depth = prev.text_depth
+                                    del_text_depth = prev.del_text_depth
+                                } else {
+                                    segs.clear()
+                                    rev_stack.clear()
+                                    props_depth = 0
+                                    p_pr_depth = 0
+                                    r_pr_depth = 0
+                                    num_pr_depth = 0
+                                    text_depth = 0
+                                    del_text_depth = 0
+                                }
+                            }
+                        }
+
+                        if is_nested_p_container(token, buf) && nested_p_container_depth > 0 {
+                            nested_p_container_depth -= 1
+                        }
+
+                        if is_qname(token, buf, "w:body") && body_inner_depth == 0 {
+                            body_depth -= 1
+                        } else if body_inner_depth > 0 {
+                            body_inner_depth -= 1
+                        }
+                    }
+                    .Text | .Cdata => {
+                        if fallback_depth > 0 { continue }
+                        if body_depth > 0 && para_depth > 0 && props_depth == 0 {
+                            let accept = if rev_stack.len() > 0 {
+                                match seg_kind_of(rev_stack[rev_stack.len() - 1].tag) {
+                                    SegKind.Del => del_text_depth > 0 || text_depth > 0
+                                    SegKind.Ins | SegKind.Text | SegKind.Barrier => text_depth > 0
+                                }
+                            } else {
+                                text_depth > 0
+                            }
+                            if accept {
+                                let raw = token.content(buf)
+                                let t = ""
+                                if token.kind is .Cdata {
+                                    append_cdata(mut t, raw)
+                                } else {
+                                    append_decoded(mut t, raw)
+                                }
+                                push_active_text(mut segs, rev_stack.view_of(), t)
+                            }
+                        }
+                    }
+                    .Comment | .Pi | .Declaration => {}
+                }
+            }
+            .NeedMore => fail xml.Error.Truncated { at: sc.offset() }
+            .Eof => break,
+        }
+    }
+    ExtractReport { changes, unsupported_revisions }
+}
+
+/// Extracts all Track Changes (`<w:del>`, `<w:ins>`, `<w:moveFrom>`, `<w:moveTo>`) from `word/document.xml` bytes.
+priv fn extract_changes_from_xml(xml_bytes: [u8]) -> Vec<Change> fails { xml.Error } {
+    extract_report_from_xml(xml_bytes)?.changes
+}
+
+/// Resolves the main document part via `_rels/.rels`, rejects OOXML Strict packages,
+/// and extracts Track Changes plus unsupported revision counts from a `.docx` buffer.
+pub fn extract_report_from_docx_bytes(raw: [u8]) -> ExtractReport fails { ExtractError } {
+    let opts = zip.Options.default()
+    let archive = zip.Archive.from_bytes_with(raw, opts) catch {
+        err => fail ExtractError.Zip(err)
+    }
+    let target = if archive.find("_rels/.rels").is_some() {
+        let rels_bytes = archive.bytes("_rels/.rels", opts) catch {
+            err => fail ExtractError.Zip(err)
+        }
+        resolve_main_part(rels_bytes.view_of())?
+    } else {
+        DEFAULT_DOC_PART
+    }
+    let doc_bytes = archive.bytes(target, opts) catch {
+        zip.Error.Missing => fail ExtractError.MissingMainPart { target }
+        err => fail ExtractError.Zip(err)
+    }
+    reject_strict_ooxml_xml(doc_bytes.view_of(), target)?
+    extract_report_from_xml(doc_bytes.view_of()) catch {
+        err => fail ExtractError.Xml { part: target, err }
+    }
+}
+
+/// Reads the main document part from a `.docx` byte buffer and extracts Track Changes.
+priv fn extract_changes_from_docx_bytes(raw: [u8]) -> Vec<Change> fails { ExtractError } {
+    extract_report_from_docx_bytes(raw)?.changes
+}
+
+/// Formats an `ExtractError` into a user-facing message.
+pub fn format_extract_error(name: str, err: ExtractError) -> str {
+    match err {
+        ExtractError.StrictOoxml => "OOXML Strict packages are not supported."
+        ExtractError.MissingMainPart { target } => "Archive '${name}' is missing ${target}."
+        ExtractError.Zip(ze) => match ze {
+            zip.Error.Missing => "Archive '${name}' is missing word/document.xml."
+            zip.Error.Truncated => "Archive '${name}' is truncated."
+            zip.Error.Malformed => "Archive '${name}' is not a valid .docx ZIP file."
+            zip.Error.InvalidName { .. } | zip.Error.DuplicateEntry | zip.Error.Overlap => {
+                "Archive '${name}' has invalid ZIP entries."
+            }
+            zip.Error.Unsupported { .. } => "Archive '${name}' uses an unsupported ZIP feature."
+            zip.Error.TooManyEntries { .. }
+            | zip.Error.ArchiveTooLarge { .. }
+            | zip.Error.EntryTooLarge { .. }
+            | zip.Error.AggregateTooLarge { .. }
+            | zip.Error.InflatedTooLarge { .. } => {
+                "Archive '${name}' exceeds ZIP size limits."
+            }
+            zip.Error.SizeMismatch | zip.Error.CrcMismatch => {
+                "Archive '${name}' failed CRC/size verification."
+            }
+        }
+        ExtractError.Xml { part, err: xe } => match xe {
+            xml.Error.Malformed { at, .. } => "Malformed XML in ${part} at byte ${at}."
+            xml.Error.Truncated { at } => "Truncated XML in ${part} at byte ${at}."
+            xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } => {
+                "XML in ${part} exceeds scanner limits."
+            }
+            xml.Error.WrongState { at } => "XML scanner error in ${part} at byte ${at}."
+        }
+    }
+}
+
+/// Three realistic academic thesis Track Changes used when launching with no CLI argument.
+pub fn sample_changes() -> Vec<Change> {
+    [
+        Change {
+            kind: .Replace
+            paragraph_index: 3
+            author: "Dr. Elena Vance"
+            date: "2026-11-14T09:42:00Z"
+            del_id: "12"
+            ins_id: "13"
+            before: "very big improvements in convergence speed"
+            after: "a 38% reduction in mean iterations to convergence"
+            context_before: "Across all five benchmark corpora, the regularized objective yielded "
+            context_after: " without sacrificing out-of-sample calibration."
+        },
+        Change {
+            kind: .Replace
+            paragraph_index: 7
+            author: "Prof. Marcus Reid"
+            date: "2026-11-15T16:08:00Z"
+            del_id: "24"
+            ins_id: "25"
+            before: "as shown before (Smith, 2022)"
+            after: "consistent with recent empirical bounds (Smith & Patel, 2024; p < 0.01, n = 420)"
+            context_before: "The interaction term remained statistically reliable under heteroskedastic errors, "
+            context_after: ", supporting Hypothesis 2."
+        },
+        Change {
+            kind: .Delete
+            paragraph_index: 11
+            author: "Dr. Elena Vance"
+            date: "2026-11-16T11:21:00Z"
+            del_id: "31"
+            ins_id: ""
+            before: " It is perhaps worth noting that this might possibly be seen as somewhat preliminary."
+            after: ""
+            context_before: "Finally, future longitudinal studies should replicate this protocol across independent sites."
+            context_after: ""
+        },
+    ]
+}

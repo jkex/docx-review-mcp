@@ -1,0 +1,485 @@
+/// Minimal native desktop GUI diff viewer for `.docx` Track Changes.
+namespace docx_diff_ui
+
+@derive(Copy, Eq, ui.Choice)
+pub enum ViewMode {
+    Focused
+    All
+}
+
+@derive(Copy, Eq)
+pub enum Msg {
+    Select(u64)
+    Prev
+    Next
+    SetView(ViewMode)
+    Quit
+}
+
+pub struct State {
+    pub title: str
+    pub source: str
+    pub error: str = ""
+    pub changes: Vec<Change>
+    pub unsupported_revisions: u64 = 0
+    pub selected: u64 = 0
+    pub view_mode: ViewMode = .Focused
+}
+
+priv const DANGER_HEX: u32 = 0xfb9890u32
+priv const OK_HEX: u32 = 0x7ccd8eu32
+priv const INFO_HEX: u32 = 0x93baedu32
+
+priv fn count_label(n: u64) -> str {
+    if n == 1 { "1 suggested change" } else { "${n} suggested changes" }
+}
+
+priv fn unsupported_badge_label(n: u64) -> str {
+    "+${n} formatting/structural"
+}
+
+priv fn unsupported_empty_desc(n: u64) -> str {
+    let noun = if n == 1 { "revision" } else { "revisions" }
+    "Found ${n} formatting or structural ${noun} (text diff view supports text/move revisions)."
+}
+
+priv fn kind_tone(k: ChangeKind) -> ui.kit.BadgeTone {
+    match k {
+        ChangeKind.Replace => .Warn
+        ChangeKind.Delete => .Danger
+        ChangeKind.Insert => .Ok
+    }
+}
+
+priv fn basename(path: str) -> str {
+    let last_slash: Option<u64> = .None
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' {
+            last_slash = .Some(i)
+        }
+        i += 1
+    }
+    match last_slash {
+        .Some(pos) if pos + 1 < path.len() => path[(pos + 1)..path.len()].clone()
+        _ => path.clone()
+    }
+}
+
+priv fn draw_diff_block(
+    mut v: ui.View<Msg>,
+    key: str,
+    badge_label: str,
+    badge_tone: ui.kit.BadgeTone,
+    tint_hex: u32,
+    text: str,
+    empty_hint: str,
+    compact: bool,
+) {
+    let t = ui.Theme.dark()
+    let accent = ui.Color.from_rgb(tint_hex, 1.0)
+    let panel_bg = ui.Color.over_srgb(t.surface, accent, 0.10)
+    let panel_border = accent.with_alpha(0.32)
+    let pad = if compact { ui.Insets.xy(12.0, 8.0) } else { ui.Insets.all(14.0) }
+    let panel_st = v.style(ui.Style {
+        bg: .Some(panel_bg)
+        border: .Some(panel_border)
+        border_w: 1.0
+        radius: 8.0
+        corners: .Rounded
+        pad
+    })
+    let text_pt: f32 = if compact { 12.5 } else { 13.5 }
+    let body_st = v.style(ui.Style {
+        font: ui.Font.sized(text_pt, ui.FACE_REGULAR)
+        color: .Some(t.text)
+    })
+    let empty_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        color: .Some(t.muted)
+    })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: panel_st }) { mut v =>
+        ui.kit.badge(mut v, "badge", badge_label, badge_tone, .Dark)
+        if text == "" {
+            v.text_box("text", empty_hint, .Fill, .Hug, empty_st)
+        } else {
+            v.text_box("text", format_visible(text), .Fill, .Hug, body_st)
+        }
+    }
+}
+
+priv fn draw_change_row(mut v: ui.View<Msg>, i: u64, c: Change, selected: bool) {
+    let t = ui.Theme.dark()
+    let accent = ui.Color.from_rgb(INFO_HEX, 1.0)
+    let bg = if selected {
+        ui.Color.over_srgb(t.surface, accent, 0.16)
+    } else {
+        ui.Color.clear()
+    }
+    let border = if selected {
+        accent.with_alpha(0.55)
+    } else {
+        t.border.with_alpha(0.60)
+    }
+    let row_st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(t.border.with_alpha(0.65))
+        pressed_bg: .Some(ui.Color.over_srgb(t.surface, accent, 0.22))
+        border: .Some(border)
+        border_w: 1.0
+        radius: 8.0
+        corners: .Rounded
+        pad: ui.Insets.xy(10.0, 9.0)
+    })
+    let idx_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_MONO)
+        color: .Some(t.muted)
+    })
+    let author_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
+        color: .Some(t.text)
+    })
+    let summary_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        color: .Some(t.muted)
+    })
+    let summary = preview_summary(c, 58)
+    let author_text = if c.author != "" { c.author } else { "Unknown author" }
+    v.col("row_${i}", ui.Box { w: .Fill, h: .Hug, gap: 5.0, style: row_st }) { mut v =>
+        v.on_click(.Select(i))
+        v.row("meta", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.text("num", "#${i + 1}", idx_st)
+            v.text("para", "P${c.paragraph_index}", idx_st)
+            v.space()
+            ui.kit.badge(mut v, "kind", c.kind.badge(), kind_tone(c.kind), .Dark)
+        }
+        v.text_box("author", author_text, .Fill, .Hug, author_st)
+        v.text_box("summary", summary, .Fill, .Hug, summary_st)
+    }
+}
+
+priv fn draw_focused_pane(mut v: ui.View<Msg>, c: Change) {
+    let t = ui.Theme.dark()
+    let author_text = if c.author != "" { c.author } else { "Unknown author" }
+    let date_text = if c.date != "" { c.date } else { "no date" }
+    let meta_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_MEDIUM)
+        color: .Some(t.muted)
+    })
+    let ctx_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        color: .Some(t.muted)
+    })
+    let preview_card_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border: .Some(t.border)
+        border_w: 1.0
+        radius: 10.0
+        corners: .Rounded
+        pad: ui.Insets.all(16.0)
+    })
+    let del_inline_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(DANGER_HEX, 1.0).with_alpha(0.12))
+        radius: 5.0
+        pad: ui.Insets.xy(8.0, 4.0)
+    })
+    let ins_inline_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(OK_HEX, 1.0).with_alpha(0.12))
+        radius: 5.0
+        pad: ui.Insets.xy(8.0, 4.0)
+    })
+    let del_txt_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        color: .Some(ui.Color.from_rgb(DANGER_HEX, 1.0))
+    })
+    let ins_txt_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        color: .Some(ui.Color.from_rgb(OK_HEX, 1.0))
+    })
+
+    v.row("meta_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+        ui.kit.badge(mut v, "kind", c.kind.badge(), kind_tone(c.kind), .Dark)
+        v.text("meta", "Paragraph ${c.paragraph_index}  ·  ${author_text}  ·  ${date_text}", meta_st)
+    }
+
+    draw_diff_block(
+        mut v,
+        "before_panel",
+        "BEFORE",
+        .Danger,
+        DANGER_HEX,
+        c.before,
+        "(nothing — pure insertion)",
+        false,
+    )
+
+    draw_diff_block(
+        mut v,
+        "after_panel",
+        "AFTER",
+        .Ok,
+        OK_HEX,
+        c.after,
+        "(deleted)",
+        false,
+    )
+
+    v.col("preview_panel", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: preview_card_st }) { mut v =>
+        ui.kit.section_heading(mut v, "heading", "SIMPLE PREVIEW", .Dark)
+        if c.context_before != "" {
+            v.text_box("ctx_before", c.context_before, .Fill, .Hug, ctx_st)
+        }
+        if c.before != "" {
+            v.row("prev_before", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Start, style: del_inline_st }) { mut v =>
+                ui.kit.badge(mut v, "tag", "−", .Danger, .Dark)
+                v.text_box("val", format_visible(c.before), .Fill, .Hug, del_txt_st)
+            }
+        }
+        if c.after != "" {
+            v.row("prev_after", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Start, style: ins_inline_st }) { mut v =>
+                ui.kit.badge(mut v, "tag", "+", .Ok, .Dark)
+                v.text_box("val", format_visible(c.after), .Fill, .Hug, ins_txt_st)
+            }
+        }
+        if c.context_after != "" {
+            v.text_box("ctx_after", c.context_after, .Fill, .Hug, ctx_st)
+        }
+    }
+}
+
+priv fn draw_all_pane(mut v: ui.View<Msg>, s: State) {
+    let t = ui.Theme.dark()
+    let accent = ui.Color.from_rgb(INFO_HEX, 1.0)
+    let hdr_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        color: .Some(t.muted)
+    })
+    for i in 0..s.changes.len() {
+        let c = s.changes[i]
+        let is_sel = i == s.selected
+        let card_border = if is_sel { accent.with_alpha(0.55) } else { t.border }
+        let card_st = v.style(ui.Style {
+            bg: .Some(t.surface)
+            border: .Some(card_border)
+            border_w: 1.0
+            radius: 10.0
+            corners: .Rounded
+            pad: ui.Insets.all(14.0)
+        })
+        let author_text = if c.author != "" { c.author } else { "Unknown author" }
+        v.col("card_${i}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+            v.on_click(.Select(i))
+            v.row("head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                ui.kit.badge(mut v, "kind", c.kind.badge(), kind_tone(c.kind), .Dark)
+                v.text("meta", "#${i + 1}  ·  P${c.paragraph_index}  ·  ${author_text}", hdr_st)
+            }
+            if c.kind is .Replace || c.kind is .Delete {
+                draw_diff_block(
+                    mut v,
+                    "before",
+                    "BEFORE",
+                    .Danger,
+                    DANGER_HEX,
+                    c.before,
+                    "(empty)",
+                    true,
+                )
+            }
+            if c.kind is .Replace || c.kind is .Insert {
+                draw_diff_block(
+                    mut v,
+                    "after",
+                    "AFTER",
+                    .Ok,
+                    OK_HEX,
+                    c.after,
+                    "(empty)",
+                    true,
+                )
+            }
+        }
+    }
+}
+
+/// Draws the Track Changes diff viewer UI.
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let root_st = v.style(ui.Style { bg: .Some(t.bg) })
+    let topbar_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        pad: ui.Insets.xy(16.0, 10.0)
+    })
+    let sidebar_st = v.style(ui.Style { bg: .Some(t.surface) })
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(14.5, ui.FACE_SEMIBOLD)
+        color: .Some(t.text)
+    })
+    let source_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+        color: .Some(t.muted)
+    })
+    let count_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_MONO)
+        color: .Some(t.subtle)
+    })
+    let empty_st = v.style(ui.Style {
+        font: ui.Font.sized(13.5, ui.FACE_REGULAR)
+        color: .Some(t.muted)
+    })
+    let n = s.changes.len()
+    let has_prev = n > 0 && s.selected > 0
+    let has_next = n > 0 && s.selected + 1 < n
+    let prev_spec = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: !has_prev }
+    let next_spec = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: !has_next }
+
+    v.col("root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        v.key(.Up, ui.Mods {}, .Prev)
+        v.key(.Down, ui.Mods {}, .Next)
+        v.key(.Escape, ui.Mods {}, .Quit)
+
+        v.row("topbar", ui.Box { w: .Fill, h: .Fixed { pt: 52.0 }, gap: 12.0, align: .Center, style: topbar_st }) { mut v =>
+            v.col("titles", ui.Box { w: .Hug, h: .Hug, gap: 1.0 }) { mut v =>
+                v.text("title", s.title, title_st)
+                v.text("source", s.source, source_st)
+            }
+            if s.error == "" {
+                v.text("count", count_label(n), count_st)
+                if s.unsupported_revisions > 0 {
+                    let badge_st = v.style(ui.Style {
+                        bg: .Some(t.border.with_alpha(0.45))
+                        border: .Some(t.border)
+                        border_w: 1.0
+                        radius: 999.0
+                        corners: .Rounded
+                        pad: ui.Insets.xy(8.0, 2.0)
+                    })
+                    let badge_txt_st = v.style(ui.Style {
+                        font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
+                        color: .Some(t.muted)
+                    })
+                    v.row("unsupported_badge", ui.Box { w: .Hug, h: .Hug, align: .Center, style: badge_st }) { mut v =>
+                        v.text("label", unsupported_badge_label(s.unsupported_revisions), badge_txt_st)
+                    }
+                }
+            }
+            v.space()
+            ui.kit.button(mut v, "prev", "Prev", prev_spec, .Dark, .Prev)
+            ui.kit.button(mut v, "next", "Next", next_spec, .Dark, .Next)
+            ui.kit.segments_of(mut v, "view_mode", s.view_mode, 148.0, .Dark, |m| .SetView(m))
+        }
+
+        ui.kit.divider_h(mut v, "top_div", .Dark)
+
+        v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.col("sidebar", ui.Box { w: .Fixed { pt: 280.0 }, h: .Fill, style: sidebar_st }) { mut v =>
+                v.scroll("list_scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0, pad: ui.Insets.all(8.0) }) { mut v =>
+                    if s.error != "" {
+                        // Hide empty-state message when showing a load error.
+                    } else if n == 0 {
+                        v.text("empty", "No changes", empty_st)
+                    } else {
+                        for i in 0..n {
+                            draw_change_row(mut v, i, s.changes[i], i == s.selected)
+                        }
+                    }
+                }
+            }
+
+            ui.kit.divider_v(mut v, "split_div", .Dark)
+
+            let detail_key = if s.error == "" && n > 0 && s.view_mode is .Focused {
+                let idx = if s.selected < n { s.selected } else { 0 }
+                "detail_${idx}"
+            } else {
+                "detail_scroll"
+            }
+            v.scroll(detail_key, ui.Box { w: .Fill, h: .Fill, gap: 14.0, pad: ui.Insets.all(20.0) }) { mut v =>
+                if s.error != "" {
+                    ui.kit.card_titled(mut v, "error_card", "Failed to load document", s.error, .Outlined, .Dark) { mut v =>
+                        let _ = v
+                    }
+                } else if n == 0 {
+                    let desc = if s.unsupported_revisions > 0 {
+                        unsupported_empty_desc(s.unsupported_revisions)
+                    } else {
+                        "Open a .docx file containing <w:del> or <w:ins> revisions."
+                    }
+                    ui.kit.card_titled(mut v, "empty_card", "No supported text revisions found", desc, .Subtle, .Dark) { mut v =>
+                        let _ = v
+                    }
+                } else if s.view_mode is .Focused {
+                    let idx = if s.selected < n { s.selected } else { 0 }
+                    draw_focused_pane(mut v, s.changes[idx])
+                } else {
+                    draw_all_pane(mut v, s)
+                }
+            }
+        }
+    }
+}
+
+/// Applies a UI message to state and emits commands (for `ui.app.run`).
+pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    let n = s.changes.len()
+    match move msg {
+        .Select(i) => {
+            if n > 0 && i < n { s.selected = i }
+        }
+        .Prev => {
+            if n > 0 && s.selected > 0 { s.selected -= 1 }
+        }
+        .Next => {
+            if n > 0 && s.selected + 1 < n { s.selected += 1 }
+        }
+        .SetView(mode) => {
+            s.view_mode = mode
+        }
+        .Quit => {
+            cmds.quit()
+        }
+    }
+}
+
+priv fn err_state(source: str, error: str) -> State {
+    State {
+        title: "DOCX Track Changes"
+        source: source.clone()
+        error: error.clone()
+        changes: []
+    }
+}
+
+priv fn load_initial_state() -> State needs { std.sys.Env, std.sys.Fs } {
+    let args = std.os.args()
+    if args.len() == 0 {
+        return State {
+            title: "DOCX Track Changes"
+            source: "Sample Academic Manuscript (demo)"
+            changes: sample_changes()
+        }
+    }
+    let path = args[0]
+    let name = basename(path)
+    let raw = std.sys.Fs.read(path) catch {
+        e => {
+            return err_state(name, "Could not read '${path}': ${std.text.show(e)}")
+        }
+    }
+    let report = extract_report_from_docx_bytes(raw.view_of()) catch {
+        err => return err_state(name, format_extract_error(name, err))
+    }
+    State {
+        title: "DOCX Track Changes"
+        source: name
+        changes: report.changes
+        unsupported_revisions: report.unsupported_revisions
+    }
+}
+
+pub fn main() -> u8 {
+    let state = provide { std.sys.SystemEnv, std.sys.SystemFs } { load_initial_state() }
+    provide { ui.WindowHost } {
+        ui.app.run("DOCX Track Changes Preview", 980.0, 640.0, move state, draw, on)
+    }
+}

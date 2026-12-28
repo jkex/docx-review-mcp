@@ -1,0 +1,850 @@
+/// Headless unit and UI interaction tests for `docx_diff_ui`.
+namespace docx_diff_ui
+
+priv fn sample_xml() -> str {
+    """
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr><w:rPr><w:del w:id="99" w:author="Ignored" w:date="2026-01-01T00:00:00Z"/></w:rPr></w:pPr>
+      <w:r><w:t>Results show </w:t></w:r>
+      <w:del w:id="1" w:author="Alice" w:date="2026-11-01T10:00:00Z">
+        <w:r><w:delText>good &amp; fast</w:delText></w:r>
+      </w:del>
+      <w:ins w:id="2" w:author="Alice" w:date="2026-11-01T10:00:00Z">
+        <w:r><w:t>significant &lt;p &amp; q&gt; &quot;gains&quot;</w:t></w:r>
+      </w:ins>
+      <w:r><w:t> overall.</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:t>Remove </w:t></w:r>
+      <w:del w:id="3" w:author="Bob" w:date="2026-11-02T12:30:00Z">
+        <w:r><w:delText>redundant &#8212; filler</w:delText></w:r>
+      </w:del>
+      <w:r><w:t> text.</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:t>Added </w:t></w:r>
+      <w:ins w:id="4" w:author="Carol" w:date="2026-11-03T15:00:00Z">
+        <w:r><w:t>new &apos;citation&apos;</w:t></w:r>
+      </w:ins>
+      <w:r><w:t> here.</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>
+"""
+}
+
+test "extract_changes_from_xml handles replace, delete, insert, entities, and ignores pPr del" {
+    let raw = std.bytes.of_str(sample_xml())
+    let changes = extract_changes_from_xml(raw.view_of()) catch { _ => { assert false; return } }
+    assert changes.len() == 3
+
+    let c0 = changes[0]
+    assert c0.kind is ChangeKind.Replace
+    assert c0.paragraph_index == 0
+    assert c0.author == "Alice"
+    assert c0.date == "2026-11-01T10:00:00Z"
+    assert c0.del_id == "1"
+    assert c0.ins_id == "2"
+    assert c0.before == "good & fast"
+    assert c0.after == "significant <p & q> \"gains\""
+    assert c0.context_before == "Results show "
+    assert c0.context_after == " overall."
+
+    let c1 = changes[1]
+    assert c1.kind is ChangeKind.Delete
+    assert c1.paragraph_index == 1
+    assert c1.author == "Bob"
+    assert c1.del_id == "3"
+    assert c1.ins_id == ""
+    assert c1.before == "redundant — filler"
+    assert c1.after == ""
+    assert c1.context_before == "Remove "
+    assert c1.context_after == " text."
+
+    let c2 = changes[2]
+    assert c2.kind is ChangeKind.Insert
+    assert c2.paragraph_index == 2
+    assert c2.author == "Carol"
+    assert c2.del_id == ""
+    assert c2.ins_id == "4"
+    assert c2.before == ""
+    assert c2.after == "new 'citation'"
+    assert c2.context_before == "Added "
+    assert c2.context_after == " here."
+}
+
+test "extract_changes_from_docx_bytes round-trips through pkg/zip" {
+    let out = zip.Archive.new()
+    let doc_bytes = std.bytes.of_str(sample_xml())
+    out.put("word/document.xml", doc_bytes.view_of(), .Deflated) catch { _ => { assert false; return } }
+    let wire = zip.Archive.to_bytes(out)
+
+    let changes = extract_changes_from_docx_bytes(wire.view_of()) catch { _ => { assert false; return } }
+    assert changes.len() == 3
+    assert changes[0].kind is ChangeKind.Replace
+    assert changes[1].kind is ChangeKind.Delete
+    assert changes[2].kind is ChangeKind.Insert
+    assert changes[0].after == "significant <p & q> \"gains\""
+}
+
+priv fn on_scene(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    on(mut s, move msg, mut cmds)
+    move cmds
+}
+
+priv fn demo_state() -> State {
+    State {
+        title: "DOCX Track Changes"
+        source: "Sample Academic Manuscript (demo)"
+        changes: sample_changes()
+    }
+}
+
+test "headless UI renders initial state cleanly with FakeShell" {
+    let scene = ui.Scene.open<Msg>(256, 980.0, 640.0)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let state = demo_state()
+
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw)
+    let root = ui.key("root")
+    assert scene.rect_of(root) is .Some(_)
+    assert scene.rect_of(root.child("topbar")) is .Some(_)
+    assert scene.rect_of(root.child("body").child("sidebar")) is .Some(_)
+    assert scene.rect_of(root.child("body").child("detail_0").child("before_panel")) is .Some(_)
+    assert scene.rect_of(root.child("body").child("detail_0").child("after_panel")) is .Some(_)
+    assert scene.rect_of(root.child("body").child("detail_0").child("preview_panel")) is .Some(_)
+}
+
+test "clicking change row, Prev/Next buttons, and Up/Down keys update selected" {
+    let scene = ui.Scene.open<Msg>(256, 980.0, 640.0)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let state = demo_state()
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw)
+
+    let list = ui.key("root").child("body").child("sidebar").child("list_scroll")
+    let row2 = list.child("row_2")
+    assert scene.rect_of(row2) is .Some(_)
+    scene.input_with(mut state, .Activate { id: row2 }, draw, on_scene)
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw)
+    assert state.selected == 2
+
+    let prev_btn = ui.key("root").child("topbar").child("prev")
+    let next_btn = ui.key("root").child("topbar").child("next")
+    scene.input_with(mut state, .Activate { id: prev_btn }, draw, on_scene)
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw)
+    assert state.selected == 1
+
+    scene.input_with(mut state, .Activate { id: next_btn }, draw, on_scene)
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw)
+    assert state.selected == 2
+
+    scene.input_with(mut state, .Key { key: .Up }, draw, on_scene)
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw)
+    assert state.selected == 1
+
+    scene.input_with(mut state, .Key { key: .Down }, draw, on_scene)
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw)
+    assert state.selected == 2
+
+    // Clamping at bounds
+    scene.input_with(mut state, .Key { key: .Down }, draw, on_scene)
+    assert state.selected == 2
+    scene.input_with(mut state, .Key { key: .Up }, draw, on_scene)
+    scene.input_with(mut state, .Key { key: .Up }, draw, on_scene)
+    scene.input_with(mut state, .Key { key: .Up }, draw, on_scene)
+    assert state.selected == 0
+}
+
+test "toggling between Focused and All view updates rendered panels" {
+    let scene = ui.Scene.open<Msg>(256, 980.0, 640.0)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let state = demo_state()
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw)
+
+    let seg_items = ui.key("root").child("topbar").child("view_mode").child("items")
+    let all_id = seg_items.child("All")
+    let focused_id = seg_items.child("Focused")
+    let detail_focused = ui.key("root").child("body").child("detail_0")
+    let detail_all = ui.key("root").child("body").child("detail_scroll")
+
+    assert state.view_mode is ViewMode.Focused
+    assert scene.rect_of(detail_focused.child("preview_panel")) is .Some(_)
+
+    scene.input_with(mut state, .Activate { id: all_id }, draw, on_scene)
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw)
+    assert state.view_mode is ViewMode.All
+    assert scene.rect_of(detail_all.child("card_0")) is .Some(_)
+    assert scene.rect_of(detail_all.child("card_1")) is .Some(_)
+    assert scene.rect_of(detail_all.child("card_2")) is .Some(_)
+
+    scene.input_with(mut state, .Activate { id: focused_id }, draw, on_scene)
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw)
+    assert state.view_mode is ViewMode.Focused
+    assert scene.rect_of(detail_focused.child("preview_panel")) is .Some(_)
+}
+
+test "0-based indexing counts empty w:p/ and ignores table-cell w:p for top-level index" {
+    let xml_doc = """
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>P0</w:t></w:r></w:p>
+    <w:p/>
+    <w:tbl><w:tr><w:tc><w:p><w:ins w:id="1" w:author="T" w:date=""><w:r><w:t>cell</w:t></w:r></w:ins></w:p></w:tc></w:tr></w:tbl>
+    <w:p><w:ins w:id="2" w:author="A" w:date=""><w:r><w:t>P2</w:t></w:r></w:ins></w:p>
+  </w:body>
+</w:document>
+"""
+    let raw = std.bytes.of_str(xml_doc)
+    let changes = extract_changes_from_xml(raw.view_of()) catch { _ => { assert false; return } }
+    assert changes.len() == 2
+    assert changes[0].after == "cell"
+    assert changes[0].paragraph_index == 1
+    assert changes[1].after == "P2"
+    assert changes[1].paragraph_index == 2
+}
+
+test "nested ins(A) > del(B) preserves B deletion" {
+    let xml_doc = """
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:ins w:id="1" w:author="Alice" w:date="">
+        <w:r><w:t>alpha </w:t></w:r>
+        <w:del w:id="2" w:author="Bob" w:date="">
+          <w:r><w:delText>beta</w:delText></w:r>
+        </w:del>
+        <w:r><w:t> gamma</w:t></w:r>
+      </w:ins>
+    </w:p>
+  </w:body>
+</w:document>
+"""
+    let raw = std.bytes.of_str(xml_doc)
+    let changes = extract_changes_from_xml(raw.view_of()) catch { _ => { assert false; return } }
+    assert changes.len() == 3
+    assert changes[0].kind is ChangeKind.Insert
+    assert changes[0].author == "Alice"
+    assert changes[0].after == "alpha "
+    assert changes[1].kind is ChangeKind.Delete
+    assert changes[1].author == "Bob"
+    assert changes[1].before == "beta"
+    assert changes[2].kind is ChangeKind.Insert
+    assert changes[2].author == "Alice"
+    assert changes[2].after == " gamma"
+}
+
+test "coalesces del+del+ins by same author and does not pair across authors" {
+    let xml_doc = """
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:del w:id="1" w:author="Alice" w:date=""><w:r><w:delText>old </w:delText></w:r></w:del>
+      <w:del w:id="2" w:author="Alice" w:date=""><w:r><w:delText>phrase</w:delText></w:r></w:del>
+      <w:ins w:id="3" w:author="Alice" w:date=""><w:r><w:t>new phrase</w:t></w:r></w:ins>
+    </w:p>
+    <w:p>
+      <w:del w:id="4" w:author="Alice" w:date=""><w:r><w:delText>foo</w:delText></w:r></w:del>
+      <w:ins w:id="5" w:author="Bob" w:date=""><w:r><w:t>bar</w:t></w:r></w:ins>
+    </w:p>
+    <w:p>
+      <w:ins w:id="6" w:author="Carol" w:date=""><w:r><w:t>fresh</w:t></w:r></w:ins>
+      <w:del w:id="7" w:author="Carol" w:date=""><w:r><w:delText>stale</w:delText></w:r></w:del>
+    </w:p>
+  </w:body>
+</w:document>
+"""
+    let raw = std.bytes.of_str(xml_doc)
+    let changes = extract_changes_from_xml(raw.view_of()) catch { _ => { assert false; return } }
+    assert changes.len() == 4
+
+    assert changes[0].kind is ChangeKind.Replace
+    assert changes[0].paragraph_index == 0
+    assert changes[0].author == "Alice"
+    assert changes[0].del_id == "1,2"
+    assert changes[0].ins_id == "3"
+    assert changes[0].before == "old phrase"
+    assert changes[0].after == "new phrase"
+
+    assert changes[1].kind is ChangeKind.Delete
+    assert changes[1].paragraph_index == 1
+    assert changes[1].author == "Alice"
+    assert changes[1].before == "foo"
+
+    assert changes[2].kind is ChangeKind.Insert
+    assert changes[2].paragraph_index == 1
+    assert changes[2].author == "Bob"
+    assert changes[2].after == "bar"
+
+    assert changes[3].kind is ChangeKind.Replace
+    assert changes[3].paragraph_index == 2
+    assert changes[3].author == "Carol"
+    assert changes[3].before == "stale"
+    assert changes[3].after == "fresh"
+}
+
+test "skips empty textless revisions such as Zotero field wrappers" {
+    let xml_doc = """
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:del w:id="1" w:author="Alice" w:date=""><w:r><w:delText>Smith, 2020</w:delText></w:r></w:del>
+      <w:ins w:id="2" w:author="Alice" w:date=""><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:ins>
+      <w:ins w:id="3" w:author="Alice" w:date=""><w:r><w:instrText>ADDIN ZOTERO_ITEM</w:instrText></w:r></w:ins>
+      <w:ins w:id="4" w:author="Alice" w:date=""><w:r><w:t>Smith, 2024</w:t></w:r></w:ins>
+    </w:p>
+  </w:body>
+</w:document>
+"""
+    let raw = std.bytes.of_str(xml_doc)
+    let changes = extract_changes_from_xml(raw.view_of()) catch { _ => { assert false; return } }
+    assert changes.len() == 1
+    assert changes[0].kind is ChangeKind.Replace
+    assert changes[0].before == "Smith, 2020"
+    assert changes[0].after == "Smith, 2024"
+    assert changes[0].del_id == "1"
+    assert changes[0].ins_id == "4"
+}
+
+test "skips mc:Fallback duplicates and isolates nested textbox paragraphs" {
+    let xml_doc = """
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+            xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+            xmlns:v="urn:schemas-microsoft-com:vml">
+  <w:body>
+    <w:p>
+      <w:del w:id="1" w:author="Alice" w:date=""><w:r><w:delText>host old</w:delText></w:r></w:del>
+      <w:r>
+        <mc:AlternateContent>
+          <mc:Choice Requires="wps">
+            <w:drawing>
+              <a:p><a:r><a:t>drawing-noise</a:t></a:r></a:p>
+              <w:txbxContent>
+                <w:p>
+                  <w:ins w:id="10" w:author="Bob" w:date=""><w:r><w:t>box edit</w:t></w:r></w:ins>
+                </w:p>
+              </w:txbxContent>
+            </w:drawing>
+          </mc:Choice>
+          <mc:Fallback>
+            <w:pict>
+              <v:textbox>
+                <w:txbxContent>
+                  <w:p>
+                    <w:ins w:id="10" w:author="Bob" w:date=""><w:r><w:t>box edit</w:t></w:r></w:ins>
+                  </w:p>
+                </w:txbxContent>
+              </v:textbox>
+            </w:pict>
+          </mc:Fallback>
+        </mc:AlternateContent>
+      </w:r>
+      <w:ins w:id="2" w:author="Alice" w:date=""><w:r><w:t>host new</w:t></w:r></w:ins>
+    </w:p>
+    <w:p>
+      <w:ins w:id="3" w:author="Carol" w:date=""><w:r><w:t>next para</w:t></w:r></w:ins>
+    </w:p>
+  </w:body>
+</w:document>
+"""
+    let raw = std.bytes.of_str(xml_doc)
+    let changes = extract_changes_from_xml(raw.view_of()) catch { _ => { assert false; return } }
+    assert changes.len() == 4
+    // Box edit flushed first while closing nested <w:p>, not duplicated from mc:Fallback
+    assert changes[0].kind is ChangeKind.Insert
+    assert changes[0].author == "Bob"
+    assert changes[0].after == "box edit"
+    assert changes[0].paragraph_index == 0
+    // Host state restored after the nested paragraph; the unrevised drawing is a
+    // barrier, so host Del and Ins are reported separately (not paired across it).
+    assert changes[1].kind is ChangeKind.Delete
+    assert changes[1].author == "Alice"
+    assert changes[1].before == "host old"
+    assert changes[1].context_after == "host new"
+    assert changes[1].paragraph_index == 0
+    assert changes[2].kind is ChangeKind.Insert
+    assert changes[2].author == "Alice"
+    assert changes[2].after == "host new"
+    assert changes[2].context_before == ""
+    assert changes[2].paragraph_index == 0
+    // Top-level paragraph index stayed 1 (not bumped by textbox <w:p> or <a:p>)
+    assert changes[3].paragraph_index == 1
+    assert changes[3].after == "next para"
+}
+
+test "w:tab inside w:pPr and m:ctrlPr do not leak into text" {
+    let xml_doc = """
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
+  <w:body>
+    <w:p>
+      <w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs></w:pPr>
+      <w:r><w:t>Lead </w:t></w:r>
+      <m:ctrlPr><w:rPr><w:ins w:id="99" w:author="X" w:date=""><w:t>ignored</w:t></w:ins></w:rPr></m:ctrlPr>
+      <w:ins w:id="1" w:author="Alice" w:date="">
+        <w:r><w:rPr><w:tabs><w:tab/></w:tabs></w:rPr><w:t>word</w:t></w:r>
+      </w:ins>
+    </w:p>
+  </w:body>
+</w:document>
+"""
+    let raw = std.bytes.of_str(xml_doc)
+    let changes = extract_changes_from_xml(raw.view_of()) catch { _ => { assert false; return } }
+    assert changes.len() == 1
+    assert changes[0].context_before == "Lead "
+    assert changes[0].after == "word"
+}
+
+test "extracts w:moveFrom and w:moveTo as changes" {
+    let xml_doc = """
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:moveFrom w:id="1" w:author="Alice" w:date="2026-11-05T08:00:00Z">
+        <w:r><w:t>moved clause</w:t></w:r>
+      </w:moveFrom>
+    </w:p>
+    <w:p>
+      <w:moveTo w:id="2" w:author="Alice" w:date="2026-11-05T08:00:00Z">
+        <w:r><w:t>moved clause</w:t></w:r>
+      </w:moveTo>
+    </w:p>
+  </w:body>
+</w:document>
+"""
+    let raw = std.bytes.of_str(xml_doc)
+    let changes = extract_changes_from_xml(raw.view_of()) catch { _ => { assert false; return } }
+    assert changes.len() == 2
+    assert changes[0].kind is ChangeKind.Delete
+    assert changes[0].paragraph_index == 0
+    assert changes[0].before == "moved clause"
+    assert changes[1].kind is ChangeKind.Insert
+    assert changes[1].paragraph_index == 1
+    assert changes[1].after == "moved clause"
+}
+
+test "whitespace-only deletion renders visible markers in preview_summary and format_visible" {
+    let c = Change {
+        kind: .Delete
+        paragraph_index: 0
+        author: "Alice"
+        date: ""
+        del_id: "1"
+        ins_id: ""
+        before: " \t\n"
+        after: ""
+        context_before: "a"
+        context_after: "b"
+    }
+    assert format_visible(c.before) == "·⇥¶"
+    assert preview_summary(c, 58) == "·⇥¶"
+    assert format_visible("hello world") == "hello world"
+}
+
+test "space replaced by NBSP renders distinct markers" {
+    let c = Change {
+        kind: .Replace
+        paragraph_index: 0
+        author: "Alice"
+        date: ""
+        del_id: "1"
+        ins_id: "2"
+        before: " "
+        after: "\u{00a0}"
+        context_before: "a"
+        context_after: "b"
+    }
+    assert format_visible(" ") == "·"
+    assert format_visible("\u{00a0}") == "°"
+    assert format_visible(" \u{00a0}\t") == "·°⇥"
+    assert format_visible("a\u{00a0}b") == "a\u{00a0}b"
+    assert preview_summary(c, 58) == "· -> °"
+}
+
+test "tracked equation text m:t is extracted and unrevised equations separate revisions" {
+    let xml_doc = """
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
+  <w:body>
+    <w:p>
+      <m:oMath>
+        <w:ins w:id="1" w:author="Alice" w:date=""><m:r><m:t>x</m:t></m:r></w:ins>
+      </m:oMath>
+    </w:p>
+    <w:p>
+      <m:oMath>
+        <w:del w:id="2" w:author="Alice" w:date=""><m:r><m:t>z</m:t></m:r></w:del>
+      </m:oMath>
+    </w:p>
+    <w:p>
+      <w:del w:id="3" w:author="Bob" w:date=""><w:r><w:delText>left</w:delText></w:r></w:del>
+      <m:oMath><m:r><m:t>y</m:t></m:r></m:oMath>
+      <w:ins w:id="4" w:author="Bob" w:date=""><w:r><w:t>right</w:t></w:r></w:ins>
+    </w:p>
+  </w:body>
+</w:document>
+"""
+    let raw = std.bytes.of_str(xml_doc)
+    let changes = extract_changes_from_xml(raw.view_of()) catch { _ => { assert false; return } }
+    assert changes.len() == 4
+
+    assert changes[0].kind is ChangeKind.Insert
+    assert changes[0].paragraph_index == 0
+    assert changes[0].after == "x"
+    assert changes[0].ins_id == "1"
+
+    assert changes[1].kind is ChangeKind.Delete
+    assert changes[1].paragraph_index == 1
+    assert changes[1].before == "z"
+    assert changes[1].del_id == "2"
+
+    assert changes[2].kind is ChangeKind.Delete
+    assert changes[2].paragraph_index == 2
+    assert changes[2].before == "left"
+    assert changes[2].context_after == "yright"
+
+    assert changes[3].kind is ChangeKind.Insert
+    assert changes[3].paragraph_index == 2
+    assert changes[3].after == "right"
+    assert changes[3].context_before == "y"
+}
+
+test "unrevised footnote reference blocks coalescing and pairing" {
+    let xml_doc = """
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:del w:id="1" w:author="Alice" w:date=""><w:r><w:delText>a</w:delText></w:r></w:del>
+      <w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteReference w:id="1"/></w:r>
+      <w:del w:id="2" w:author="Alice" w:date=""><w:r><w:delText>b</w:delText></w:r></w:del>
+    </w:p>
+    <w:p>
+      <w:del w:id="3" w:author="Alice" w:date=""><w:r><w:delText>a</w:delText></w:r></w:del>
+      <w:r><w:footnoteReference w:id="2"/></w:r>
+      <w:ins w:id="4" w:author="Alice" w:date=""><w:r><w:t>b</w:t></w:r></w:ins>
+    </w:p>
+  </w:body>
+</w:document>
+"""
+    let raw = std.bytes.of_str(xml_doc)
+    let changes = extract_changes_from_xml(raw.view_of()) catch { _ => { assert false; return } }
+    assert changes.len() == 4
+
+    assert changes[0].kind is ChangeKind.Delete
+    assert changes[0].before == "a"
+    assert changes[0].del_id == "1"
+    assert changes[0].context_after == ""
+    assert changes[1].kind is ChangeKind.Delete
+    assert changes[1].before == "b"
+    assert changes[1].del_id == "2"
+
+    assert changes[2].kind is ChangeKind.Delete
+    assert changes[2].paragraph_index == 1
+    assert changes[2].before == "a"
+    assert changes[2].context_after == "b"
+    assert changes[3].kind is ChangeKind.Insert
+    assert changes[3].paragraph_index == 1
+    assert changes[3].after == "b"
+    assert changes[3].context_before == ""
+}
+
+test "ins X, del Y, ins Z by same author yields Insert(X) then Replace(Y -> Z)" {
+    let xml_doc = """
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:ins w:id="1" w:author="Alice" w:date=""><w:r><w:t>X</w:t></w:r></w:ins>
+      <w:del w:id="2" w:author="Alice" w:date=""><w:r><w:delText>Y</w:delText></w:r></w:del>
+      <w:ins w:id="3" w:author="Alice" w:date=""><w:r><w:t>Z</w:t></w:r></w:ins>
+    </w:p>
+  </w:body>
+</w:document>
+"""
+    let raw = std.bytes.of_str(xml_doc)
+    let changes = extract_changes_from_xml(raw.view_of()) catch { _ => { assert false; return } }
+    assert changes.len() == 2
+    assert changes[0].kind is ChangeKind.Insert
+    assert changes[0].after == "X"
+    assert changes[0].ins_id == "1"
+    assert changes[1].kind is ChangeKind.Replace
+    assert changes[1].before == "Y"
+    assert changes[1].after == "Z"
+    assert changes[1].del_id == "2"
+    assert changes[1].ins_id == "3"
+    assert changes[1].context_before == "X"
+}
+
+test "error state hides count badge and sidebar empty label" {
+    let scene = ui.Scene.open<Msg>(256, 980.0, 640.0)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+
+    let bad_state = err_state("broken.docx", "Malformed XML")
+    let _ = scene.step_with(bad_state, mut shell, ui.OutlineText {}, draw)
+    let root = ui.key("root")
+    assert scene.rect_of(root.child("topbar").child("count")) is .None
+    assert scene.rect_of(root.child("body").child("sidebar").child("list_scroll").child("empty")) is .None
+    assert scene.rect_of(root.child("body").child("detail_scroll").child("error_card")) is .Some(_)
+}
+
+test "focused mode keys detail scroll by selection" {
+    let scene = ui.Scene.open<Msg>(256, 980.0, 640.0)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let root = ui.key("root")
+
+    let state = demo_state()
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw)
+    assert scene.rect_of(root.child("body").child("detail_0")) is .Some(_)
+    scene.input_with(mut state, .Key { key: .Down }, draw, on_scene)
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw)
+    assert state.selected == 1
+    assert scene.rect_of(root.child("body").child("detail_1")) is .Some(_)
+    assert scene.rect_of(root.child("body").child("detail_0")) is .None
+}
+
+test "resolves non-default main part via _rels/.rels with leading slash" {
+    let rels_xml = """
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="/word/document2.xml"/>
+</Relationships>
+"""
+    let out = zip.Archive.new()
+    let rels_bytes = std.bytes.of_str(rels_xml)
+    let doc_bytes = std.bytes.of_str(sample_xml())
+    out.put("_rels/.rels", rels_bytes.view_of(), .Deflated) catch { _ => { assert false; return } }
+    out.put("word/document2.xml", doc_bytes.view_of(), .Deflated) catch { _ => { assert false; return } }
+    let wire = zip.Archive.to_bytes(out)
+
+    let report = extract_report_from_docx_bytes(wire.view_of()) catch { _ => { assert false; return } }
+    assert report.changes.len() == 3
+    assert report.changes[0].after == "significant <p & q> \"gains\""
+    assert report.unsupported_revisions == 1
+}
+
+test "rejects OOXML Strict packages declared in _rels/.rels" {
+    let strict_rels = """
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>
+"""
+    let out = zip.Archive.new()
+    let rels_bytes = std.bytes.of_str(strict_rels)
+    let doc_bytes = std.bytes.of_str(sample_xml())
+    out.put("_rels/.rels", rels_bytes.view_of(), .Deflated) catch { _ => { assert false; return } }
+    out.put("word/document.xml", doc_bytes.view_of(), .Deflated) catch { _ => { assert false; return } }
+    let wire = zip.Archive.to_bytes(out)
+
+    let got_strict = false
+    let _ = extract_report_from_docx_bytes(wire.view_of()) catch {
+        ExtractError.StrictOoxml => {
+            got_strict = true
+            let msg = format_extract_error("strict.docx", ExtractError.StrictOoxml)
+            assert msg == "OOXML Strict packages are not supported."
+            ExtractReport { changes: [] }
+        }
+        _ => {
+            assert false
+            ExtractReport { changes: [] }
+        }
+    }
+    assert got_strict
+}
+
+test "prefers w16du:dateUtc over w:date when present" {
+    let xml_doc = """
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:w16du="http://schemas.microsoft.com/office/word/2023/wordml/word16du">
+  <w:body>
+    <w:p>
+      <w:ins w:id="1" w:author="Alice" w:date="2026-11-01T12:00:00Z" w16du:dateUtc="2026-11-01T10:00:00Z">
+        <w:r><w:t>utc</w:t></w:r>
+      </w:ins>
+    </w:p>
+    <w:p>
+      <w:del w:id="2" w:author="Bob" w:date="2026-11-02T14:00:00Z">
+        <w:r><w:delText>fallback</w:delText></w:r>
+      </w:del>
+    </w:p>
+    <w:p>
+      <w:moveFrom w:id="3" w:author="Carol" w:date="2026-11-03T09:00:00Z" w16du:dateUtc="2026-11-03T07:00:00Z">
+        <w:r><w:t>moved</w:t></w:r>
+      </w:moveFrom>
+    </w:p>
+    <w:p>
+      <w:moveTo w:id="4" w:author="Carol" w:date="2026-11-03T09:00:00Z" w16du:dateUtc="">
+        <w:r><w:t>moved</w:t></w:r>
+      </w:moveTo>
+    </w:p>
+  </w:body>
+</w:document>
+"""
+    let raw = std.bytes.of_str(xml_doc)
+    let changes = extract_changes_from_xml(raw.view_of()) catch { _ => { assert false; return } }
+    assert changes.len() == 4
+    assert changes[0].date == "2026-11-01T10:00:00Z"
+    assert changes[1].date == "2026-11-02T14:00:00Z"
+    assert changes[2].date == "2026-11-03T07:00:00Z"
+    assert changes[3].date == "2026-11-03T09:00:00Z"
+}
+
+test "counts unsupported formatting and structural revisions without fake text changes" {
+    let xml_doc = """
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">
+  <w:body>
+    <w:p>
+      <w:pPr>
+        <w:rPr><w:ins w:id="1" w:author="Alice" w:date="2026-11-01T00:00:00Z"/></w:rPr>
+        <w:pPrChange w:id="2" w:author="Alice" w:date="2026-11-01T00:00:00Z">
+          <w:pPr><w:rPr><w:del w:id="99" w:author="Old" w:date=""/></w:rPr></w:pPr>
+        </w:pPrChange>
+      </w:pPr>
+      <w:r>
+        <w:rPr>
+          <w:b/>
+          <w:rPrChange w:id="3" w:author="Alice" w:date="2026-11-01T00:00:00Z">
+            <w:rPr/>
+          </w:rPrChange>
+        </w:rPr>
+        <w:t>Formatted text only</w:t>
+      </w:r>
+    </w:p>
+    <w:tbl>
+      <w:tblPr><w:tblPrChange w:id="4" w:author="Bob" w:date=""><w:tblPr/></w:tblPrChange></w:tblPr>
+      <w:tr>
+        <w:trPr>
+          <w:ins w:id="5" w:author="Bob" w:date=""/>
+          <w:trPrChange w:id="6" w:author="Bob" w:date=""><w:trPr/></w:trPrChange>
+        </w:trPr>
+        <w:tc>
+          <w:tcPr><w:tcPrChange w:id="7" w:author="Bob" w:date=""><w:tcPr/></w:tcPrChange></w:tcPr>
+          <w:p><w:r><w:t>cell</w:t></w:r></w:p>
+        </w:tc>
+      </w:tr>
+    </w:tbl>
+    <w:sectPr><w:sectPrChange w:id="8" w:author="Bob" w:date=""><w:sectPr/></w:sectPrChange></w:sectPr>
+    <mc:AlternateContent>
+      <mc:Choice Requires="wps"/>
+      <mc:Fallback>
+        <w:p><w:r><w:rPr><w:rPrChange w:id="9" w:author="Noise" w:date=""><w:rPr/></w:rPrChange></w:rPr><w:t>skip</w:t></w:r></w:p>
+      </mc:Fallback>
+    </mc:AlternateContent>
+  </w:body>
+</w:document>
+"""
+    let raw = std.bytes.of_str(xml_doc)
+    let report = extract_report_from_xml(raw.view_of()) catch { _ => { assert false; return } }
+    assert report.changes.len() == 0
+    // 1: pPr/rPr/ins, 2: pPrChange (nested old del ignored), 3: rPrChange,
+    // 4: tblPrChange, 5: trPr/ins, 6: trPrChange, 7: tcPrChange, 8: sectPrChange;
+    // 9 inside mc:Fallback is skipped.
+    assert report.unsupported_revisions == 8
+
+    let scene = ui.Scene.open<Msg>(256, 980.0, 640.0)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let state = State {
+        title: "DOCX Track Changes"
+        source: "formatting_only.docx"
+        changes: report.changes
+        unsupported_revisions: report.unsupported_revisions
+    }
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw)
+    let root = ui.key("root")
+    assert scene.rect_of(root.child("topbar").child("unsupported_badge")) is .Some(_)
+    assert scene.rect_of(root.child("body").child("detail_scroll").child("empty_card")) is .Some(_)
+    assert unsupported_badge_label(report.unsupported_revisions) == "+8 formatting/structural"
+    assert unsupported_empty_desc(report.unsupported_revisions) == "Found 8 formatting or structural revisions (text diff view supports text/move revisions)."
+    assert unsupported_empty_desc(1) == "Found 1 formatting or structural revision (text diff view supports text/move revisions)."
+}
+
+test "rejects Strict OOXML document XML even with transitional _rels/.rels" {
+    let transitional_rels = """
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>
+"""
+    let strict_doc = """
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://purl.oclc.org/ooxml/wordprocessingml/main">
+  <w:body><w:p><w:r><w:t>strict</w:t></w:r></w:p></w:body>
+</w:document>
+"""
+    let out = zip.Archive.new()
+    let rels_bytes = std.bytes.of_str(transitional_rels)
+    let doc_bytes = std.bytes.of_str(strict_doc)
+    out.put("_rels/.rels", rels_bytes.view_of(), .Deflated) catch { _ => { assert false; return } }
+    out.put("word/document.xml", doc_bytes.view_of(), .Deflated) catch { _ => { assert false; return } }
+    let wire = zip.Archive.to_bytes(out)
+
+    let got_strict = false
+    let _ = extract_report_from_docx_bytes(wire.view_of()) catch {
+        ExtractError.StrictOoxml => {
+            got_strict = true
+            ExtractReport { changes: [] }
+        }
+        _ => {
+            assert false
+            ExtractReport { changes: [] }
+        }
+    }
+    assert got_strict
+}
+
+test "counts tblPrExChange, tblGridChange, numberingChange, cellIns/Del/Merge, and numPr/ins" {
+    let xml_doc = """
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr>
+        <w:numPr>
+          <w:ilvl w:val="0"/>
+          <w:numId w:val="1"/>
+          <w:ins w:id="1" w:author="Alice" w:date="2026-11-01T00:00:00Z"/>
+          <w:numberingChange w:id="2" w:author="Alice" w:date="2026-11-01T00:00:00Z" w:original="%1."/>
+        </w:numPr>
+        <w:pPrChange w:id="99" w:author="Old" w:date="">
+          <w:pPr><w:numPr><w:ins w:id="100" w:author="Old" w:date=""/></w:numPr></w:pPr>
+        </w:pPrChange>
+      </w:pPr>
+      <w:r><w:t>List item</w:t></w:r>
+    </w:p>
+    <w:tbl>
+      <w:tblGrid>
+        <w:gridCol w:w="2000"/>
+        <w:tblGridChange w:id="3"><w:tblGrid><w:gridCol w:w="1500"/></w:tblGrid></w:tblGridChange>
+      </w:tblGrid>
+      <w:tr>
+        <w:tblPrEx>
+          <w:tblPrExChange w:id="4" w:author="Bob" w:date=""><w:tblPrEx/></w:tblPrExChange>
+        </w:tblPrEx>
+        <w:tc>
+          <w:tcPr>
+            <w:cellIns w:id="5" w:author="Bob" w:date=""/>
+            <w:cellDel w:id="6" w:author="Bob" w:date=""/>
+            <w:cellMerge w:id="7" w:author="Bob" w:date="" w:vMerge="cont"/>
+          </w:tcPr>
+          <w:p><w:r><w:t>cell</w:t></w:r></w:p>
+        </w:tc>
+      </w:tr>
+    </w:tbl>
+  </w:body>
+</w:document>
+"""
+    let raw = std.bytes.of_str(xml_doc)
+    let report = extract_report_from_xml(raw.view_of()) catch { _ => { assert false; return } }
+    assert report.changes.len() == 0
+    // 1: numPr/ins, 2: numberingChange, 99: pPrChange (nested numPr/ins 100 ignored),
+    // 3: tblGridChange, 4: tblPrExChange, 5: cellIns, 6: cellDel, 7: cellMerge.
+    assert report.unsupported_revisions == 8
+}
