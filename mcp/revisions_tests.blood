@@ -198,7 +198,7 @@ test "update_change refuses author_mismatch and invalid inputs" {
     assert r_marker is .Err(e) && e.code == "reserved_marker"
 }
 
-test "compare_change_dispositions classifies accepted, rejected, modified, and pending including shifted paragraphs" {
+test "compare_change_dispositions classifies outcomes conservatively when paragraphs shift" {
     let prev = rev_wrap(r#"<w:p><w:r><w:t xml:space="preserve">One </w:t></w:r><w:del w:id="1" w:author="Agent" w:date="2026-12-01T00:00:00Z"><w:r><w:delText>old_a</w:delText></w:r></w:del><w:ins w:id="2" w:author="Agent" w:date="2026-12-01T00:00:00Z"><w:r><w:t>new_a</w:t></w:r></w:ins></w:p><w:p><w:r><w:t xml:space="preserve">Two </w:t></w:r><w:del w:id="3" w:author="Agent" w:date="2026-12-01T00:00:00Z"><w:r><w:delText>old_b</w:delText></w:r></w:del><w:ins w:id="4" w:author="Agent" w:date="2026-12-01T00:00:00Z"><w:r><w:t>new_b</w:t></w:r></w:ins></w:p><w:p><w:r><w:t xml:space="preserve">Three </w:t></w:r><w:del w:id="5" w:author="Agent" w:date="2026-12-01T00:00:00Z"><w:r><w:delText>old_c</w:delText></w:r></w:del><w:ins w:id="6" w:author="Agent" w:date="2026-12-01T00:00:00Z"><w:r><w:t>new_c</w:t></w:r></w:ins></w:p><w:p><w:r><w:t xml:space="preserve">Four </w:t></w:r><w:del w:id="7" w:author="Agent" w:date="2026-12-01T00:00:00Z"><w:r><w:delText>old_d</w:delText></w:r></w:del><w:ins w:id="8" w:author="Agent" w:date="2026-12-01T00:00:00Z"><w:r><w:t>new_d</w:t></w:r></w:ins></w:p><w:p><w:r><w:t xml:space="preserve">Five </w:t></w:r><w:del w:id="9" w:author="Agent" w:date="2026-12-01T00:00:00Z"><w:r><w:delText>drop_me</w:delText></w:r></w:del></w:p><w:p><w:ins w:id="10" w:author="Other" w:date="2026-12-01T00:00:00Z"><w:r><w:t>other</w:t></w:r></w:ins></w:p>"#)
     let cur = rev_wrap(r#"<w:p><w:r><w:t>New header</w:t></w:r></w:p><w:p><w:r><w:t>One new_a</w:t></w:r></w:p><w:p><w:r><w:t>Two old_b</w:t></w:r></w:p><w:p><w:r><w:t>Three alt_c</w:t></w:r></w:p><w:p><w:r><w:t xml:space="preserve">Four </w:t></w:r><w:del w:id="7" w:author="Agent" w:date="2026-12-01T00:00:00Z"><w:r><w:delText>old_d</w:delText></w:r></w:del><w:ins w:id="8" w:author="Agent" w:date="2026-12-01T00:00:00Z"><w:r><w:t>new_d</w:t></w:r></w:ins></w:p><w:p><w:r><w:t>Five</w:t></w:r></w:p><w:p><w:r><w:t>other</w:t></w:r></w:p>"#)
     let disps = docx_mcp.revisions.compare_change_dispositions(
@@ -209,7 +209,7 @@ test "compare_change_dispositions classifies accepted, rejected, modified, and p
     assert disps.len() == 5
     assert disps[0].change_id == "1:2" && disps[0].status == "accepted"
     assert disps[1].change_id == "3:4" && disps[1].status == "rejected"
-    assert disps[2].change_id == "5:6" && disps[2].status == "modified"
+    assert disps[2].change_id == "5:6" && disps[2].status == "unknown"
     assert disps[3].change_id == "7:8" && disps[3].status == "pending"
     assert disps[4].change_id == "9" && disps[4].status == "accepted"
 
@@ -453,4 +453,63 @@ test "compare_change_dispositions excludes pending insertion text from acceptanc
     assert disps.len() == 2
     assert disps[0].change_id == "1" && disps[0].status == "rejected"
     assert disps[1].change_id == "2" && disps[1].status == "pending"
+}
+
+test "dispositions use the edit position even when common text repeats elsewhere" {
+    let prev = rev_wrap(r#"<w:p><w:r><w:t>Both are visible and </w:t></w:r><w:del w:id="1" w:author="Agent"><w:r><w:delText>is</w:delText></w:r></w:del><w:ins w:id="2" w:author="Agent"><w:r><w:t>are</w:t></w:r></w:ins><w:r><w:t> in this set.</w:t></w:r></w:p><w:p><w:del w:id="3" w:author="Agent"><w:r><w:delText>Very </w:delText></w:r></w:del><w:r><w:t>Fast.</w:t></w:r></w:p><w:p><w:ins w:id="4" w:author="Agent"><w:r><w:t>Very </w:t></w:r></w:ins><w:r><w:t>Slow.</w:t></w:r></w:p><w:p><w:r><w:t>Very nearby.</w:t></w:r></w:p>"#)
+    let cur = rev_wrap(r#"<w:p><w:r><w:t>Both are visible and are in this set.</w:t></w:r></w:p><w:p><w:r><w:t>Fast.</w:t></w:r></w:p><w:p><w:r><w:t>Slow.</w:t></w:r></w:p><w:p><w:r><w:t>Very nearby.</w:t></w:r></w:p>"#)
+    let changes = docx_mcp.revisions.compare_change_dispositions(std.bytes.of_str(prev).view_of(), std.bytes.of_str(cur).view_of(), "Agent")?
+    assert changes.len() == 3
+    assert changes[0].status == "accepted"
+    assert changes[1].status == "accepted"
+    assert changes[2].status == "rejected"
+}
+
+test "modified IDs are reserved before matching renumbered content" {
+    let prev = rev_wrap(r#"<w:p><w:r><w:t>First</w:t></w:r><w:ins w:id="1" w:author="Agent"><w:r><w:t>alpha</w:t></w:r></w:ins></w:p><w:p><w:r><w:t>Second</w:t></w:r><w:ins w:id="2" w:author="Agent"><w:r><w:t>beta</w:t></w:r></w:ins></w:p>"#)
+    let cur = rev_wrap(r#"<w:p><w:r><w:t>First</w:t></w:r></w:p><w:p><w:r><w:t>Second</w:t></w:r><w:ins w:id="2" w:author="Agent"><w:r><w:t>alpha</w:t></w:r></w:ins></w:p>"#)
+    let changes = docx_mcp.revisions.compare_change_dispositions(std.bytes.of_str(prev).view_of(), std.bytes.of_str(cur).view_of(), "Agent")?
+    assert changes.len() == 2
+    assert changes[0].status == "rejected"
+    assert changes[1].status == "modified"
+}
+
+test "list_changes reports a human deletion nested in an agent insertion" {
+    let doc = rev_wrap(r#"<w:p><w:ins w:id="1" w:author="Agent"><w:r><w:t>alpha </w:t></w:r><w:del w:id="2" w:author="Human"><w:r><w:delText>beta</w:delText></w:r></w:del><w:r><w:t>gamma</w:t></w:r></w:ins></w:p>"#)
+    let changes = docx_mcp.revisions.list_changes(std.bytes.of_str(doc).view_of())?
+    assert changes.len() == 2
+    assert changes[0].after == "alpha gamma"
+    assert changes[1].author == "Human" && changes[1].before == "beta"
+}
+
+test "reused IDs in another paragraph do not steal an accepted change" {
+    let previous = rev_wrap(r#"<w:p><w:r><w:t>First </w:t></w:r><w:ins w:id="1" w:author="Agent"><w:r><w:t>alpha</w:t></w:r></w:ins></w:p><w:p><w:r><w:t>Second </w:t></w:r><w:ins w:id="2" w:author="Agent"><w:r><w:t>beta</w:t></w:r></w:ins></w:p>"#)
+    let current = rev_wrap(r#"<w:p><w:r><w:t>First alpha</w:t></w:r></w:p><w:p><w:r><w:t>Second </w:t></w:r><w:ins w:id="1" w:author="Agent"><w:r><w:t>beta</w:t></w:r></w:ins></w:p>"#)
+    let changes = docx_mcp.revisions.compare_change_dispositions(std.bytes.of_str(previous).view_of(), std.bytes.of_str(current).view_of(), "Agent")?
+    assert changes.len() == 2
+    assert changes[0].status == "accepted"
+    assert changes[1].status == "pending"
+}
+
+test "several changes in one paragraph align together" {
+    let previous = rev_wrap(r#"<w:p><w:r><w:t>A</w:t></w:r><w:ins w:id="1" w:author="Agent"><w:r><w:t>alpha</w:t></w:r></w:ins><w:r><w:t>B</w:t></w:r><w:del w:id="2" w:author="Agent"><w:r><w:delText>beta</w:delText></w:r></w:del><w:ins w:id="3" w:author="Agent"><w:r><w:t>gamma</w:t></w:r></w:ins><w:ins w:id="4" w:author="Agent"><w:r><w:t>delta</w:t></w:r></w:ins></w:p>"#)
+    let current = rev_wrap(r#"<w:p><w:r><w:t>AalphaBgammadelta</w:t></w:r></w:p>"#)
+    let changed = docx_mcp.revisions.compare_change_dispositions(std.bytes.of_str(previous).view_of(), std.bytes.of_str(current).view_of(), "Agent")?
+    assert changed.len() == 3
+    assert changed[0].status == "accepted"
+    assert changed[1].status == "accepted"
+    assert changed[2].status == "accepted"
+    let mixed = rev_wrap(r#"<w:p><w:r><w:t>AalphaBbetadelta</w:t></w:r></w:p>"#)
+    let outcomes = docx_mcp.revisions.compare_change_dispositions(std.bytes.of_str(previous).view_of(), std.bytes.of_str(mixed).view_of(), "Agent")?
+    assert outcomes[0].status == "accepted"
+    assert outcomes[1].status == "rejected"
+    assert outcomes[2].status == "accepted"
+}
+
+test "closed nested changes need evidence from their open parent" {
+    let previous = rev_wrap(r#"<w:p><w:ins w:id="1" w:author="Human"><w:r><w:t>alpha </w:t></w:r><w:del w:id="2" w:author="Agent"><w:r><w:delText>beta</w:delText></w:r></w:del></w:ins></w:p>"#)
+    let current = rev_wrap(r#"<w:p><w:ins w:id="1" w:author="Human"><w:r><w:t>alpha beta</w:t></w:r></w:ins></w:p>"#)
+    let changed = docx_mcp.revisions.compare_change_dispositions(std.bytes.of_str(previous).view_of(), std.bytes.of_str(current).view_of(), "Agent")?
+    assert changed.len() == 1
+    assert changed[0].status == "unknown"
 }

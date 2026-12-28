@@ -6,7 +6,7 @@ Reference rules distilled from Microsoft's official public implementations — [
 
 ## 1. Core Architectural Rule: Lossless Byte-Span Patching
 
-- **Edit original XML in place** via byte-span splicing; copy all untouched ZIP entries byte-for-byte verbatim (`into_entries()` + `put_entry()`).
+- **Edit original XML in place** via byte-span splicing; preserve all untouched compressed payloads and compression methods (`into_entries()` + `put_entry()`).
 - **Never use `MarkupSimplifier` or `WmlComparer`-style rewrites on a write path:** `Open-Xml-PowerTools`'s `WmlComparer` strips bookmarks, comments, content controls, fields, and hyperlinks, and accepts existing revisions before comparing.
 - **Preserve root `xmlns:*` and `mc:Ignorable` verbatim:** `Open-XML-SDK` fails validation if any prefix listed in `mc:Ignorable` lacks a matching `xmlns` declaration.
 
@@ -59,6 +59,6 @@ Reference rules distilled from Microsoft's official public implementations — [
   - On **read (`ui/`):** Skip `mc:Fallback` so textbox content is never counted twice.
   - On **write (`mcp/`):** Preserve both `mc:Choice` and `mc:Fallback` verbatim and refuse edits inside `mc:AlternateContent`.
 - **Avoiding Word's repair dialog:**
-  - Verify CRCs/sizes of all untouched ZIP entries before copying them verbatim.
+  - Verify CRCs/sizes of all untouched ZIP entries before copying their compressed payloads.
   - Use exclusive file creation (`OpenHow.CreateNew` / `O_CREAT | O_EXCL`) and clean up on write failure.
   - Validate input and patched output XML before publishing (no new errors introduced, no protected structure lost).

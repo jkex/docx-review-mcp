@@ -160,7 +160,7 @@ fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
 
     let t_read_feedback = mcp.Tool.new(
         "docx_read_feedback",
-        "Summarize comment threads, user comments, open Track Changes, and (given previous_path) dispositions of prior Track Changes (pending/accepted/rejected/modified).",
+        "Summarize comment threads, user comments, open Track Changes, and (given previous_path) dispositions of prior Track Changes (pending/accepted/rejected/modified/unknown).",
         read_feedback_schema,
     ).with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(true), idempotent_hint: .Some(true) })
 

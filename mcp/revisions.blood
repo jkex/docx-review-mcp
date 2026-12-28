@@ -326,6 +326,7 @@ struct RawRev {
     author: str
     date: str
     paragraph_index: u64
+    text_offset: u64
     xml_start: u64
     xml_end: u64
     inner_start: u64
@@ -349,6 +350,7 @@ struct ActiveRev {
     author: str
     date: str
     paragraph_index: u64
+    text_offset: u64
     xml_start: u64
     inner_start: u64
     depth: u64
@@ -373,6 +375,7 @@ fn ActiveRev.empty() -> ActiveRev {
         author: "",
         date: "",
         paragraph_index: 0,
+        text_offset: 0,
         xml_start: 0,
         inner_start: 0,
         depth: 0,
@@ -400,6 +403,7 @@ struct PairedChange {
 /// Parsed document view for Track Changes listing, editing, and disposition comparison.
 struct RevisionsDoc {
     raw_revs: Vec<RawRev>
+    nested_revs: Vec<RawRev>
     paragraph_texts: Vec<str>
     max_w_id: u64
     has_w_id: bool
@@ -463,6 +467,8 @@ fn parse_revisions_doc(xml_bytes: [u8]) -> RevisionsDoc fails { RevisionError } 
     let cur_vis_t = std.bytes.Bytes.new()
 
     let active_rev = ActiveRev.empty()
+    let suspended_revs: Vec<ActiveRev> = []
+    let nested_revs: Vec<RawRev> = []
     let has_rev_in_p: bool = false
     let gap_broken: bool = true
 
@@ -538,6 +544,10 @@ fn parse_revisions_doc(xml_bytes: [u8]) -> RevisionsDoc fails { RevisionError } 
                         gap_broken = true
                     }
                 } else if in_top_p && mc_fallback_depth == 0 {
+                    if active_rev.active && !active_rev.in_rpr && nested_p_ignore_depth == 0 &&
+                        (q == "w:del" || q == "w:ins") {
+                        suspended_revs.push(std.mem.replace(mut active_rev, ActiveRev.empty()))
+                    }
                     if active_rev.active {
                         if !is_empty {
                             active_rev.depth += 1
@@ -609,14 +619,15 @@ fn parse_revisions_doc(xml_bytes: [u8]) -> RevisionsDoc fails { RevisionError } 
                             attr_q(tok, xml_bytes, "w:date") ?? ""
                         }
                         let is_adj = has_rev_in_p && !gap_broken
-                        let in_prot = field_depth > 0 || fld_simple_depth > 0 || sdt_depth > 0 || zotero_bm_ids.len() > 0
+                        let in_prot = suspended_revs.len() > 0 || field_depth > 0 || fld_simple_depth > 0 || sdt_depth > 0 || zotero_bm_ids.len() > 0
                         if is_empty {
-                            raw_revs.push(RawRev {
+                            let node = RawRev {
                                 kind: rk,
                                 id: rid,
                                 author: rauthor,
                                 date: rdate,
                                 paragraph_index: cur_p_idx,
+                                text_offset: cur_p_vis.len(),
                                 xml_start: tok.start,
                                 xml_end: tok.end,
                                 inner_start: tok.end,
@@ -628,9 +639,15 @@ fn parse_revisions_doc(xml_bytes: [u8]) -> RevisionsDoc fails { RevisionError } 
                                 first_rpr_end: 0,
                                 adjacent_to_prev: is_adj,
                                 in_protected_span: in_prot,
-                            })
-                            has_rev_in_p = true
-                            gap_broken = false
+                            }
+                            if suspended_revs.len() > 0 {
+                                nested_revs.push(node)
+                                active_rev = suspended_revs.pop() catch { _ => fail make_err("internal_error", "missing parent revision state") }
+                            } else {
+                                raw_revs.push(node)
+                                has_rev_in_p = true
+                                gap_broken = false
+                            }
                         } else {
                             active_rev = ActiveRev {
                                 active: true,
@@ -639,6 +656,7 @@ fn parse_revisions_doc(xml_bytes: [u8]) -> RevisionsDoc fails { RevisionError } 
                                 author: rauthor,
                                 date: rdate,
                                 paragraph_index: cur_p_idx,
+                                text_offset: cur_p_vis.len(),
                                 xml_start: tok.start,
                                 inner_start: tok.end,
                                 depth: 1,
@@ -758,12 +776,13 @@ fn parse_revisions_doc(xml_bytes: [u8]) -> RevisionsDoc fails { RevisionError } 
                         }
                         if active_rev.depth == 0 {
                             let finished = std.mem.replace(mut active_rev, ActiveRev.empty())
-                            raw_revs.push(RawRev {
+                            let node = RawRev {
                                 kind: finished.kind,
                                 id: finished.id,
                                 author: finished.author,
                                 date: finished.date,
                                 paragraph_index: finished.paragraph_index,
+                                text_offset: finished.text_offset,
                                 xml_start: finished.xml_start,
                                 xml_end: tok.end,
                                 inner_start: finished.inner_start,
@@ -775,9 +794,15 @@ fn parse_revisions_doc(xml_bytes: [u8]) -> RevisionsDoc fails { RevisionError } 
                                 first_rpr_end: finished.first_rpr_end,
                                 adjacent_to_prev: finished.adjacent_to_prev,
                                 in_protected_span: finished.in_protected_span,
-                            })
-                            has_rev_in_p = true
-                            gap_broken = false
+                            }
+                            if suspended_revs.len() > 0 {
+                                nested_revs.push(node)
+                                active_rev = suspended_revs.pop() catch { _ => fail make_err("internal_error", "missing parent revision state") }
+                            } else {
+                                raw_revs.push(node)
+                                has_rev_in_p = true
+                                gap_broken = false
+                            }
                             if p_direct_depth > 0 {
                                 p_direct_depth -= 1
                             }
@@ -853,6 +878,7 @@ fn parse_revisions_doc(xml_bytes: [u8]) -> RevisionsDoc fails { RevisionError } 
 
     RevisionsDoc {
         raw_revs,
+        nested_revs,
         paragraph_texts,
         max_w_id,
         has_w_id,
@@ -869,6 +895,7 @@ fn clone_raw_rev(r: RawRev) -> RawRev {
         author: r.author.clone(),
         date: r.date.clone(),
         paragraph_index: r.paragraph_index,
+        text_offset: r.text_offset,
         xml_start: r.xml_start,
         xml_end: r.xml_end,
         inner_start: r.inner_start,
@@ -881,6 +908,15 @@ fn clone_raw_rev(r: RawRev) -> RawRev {
         adjacent_to_prev: r.adjacent_to_prev,
         in_protected_span: r.in_protected_span,
     }
+}
+
+fn pair_document_revs(doc: RevisionsDoc) -> Vec<PairedChange> {
+    let changes = pair_raw_revs(doc.raw_revs)
+    for i in 0..doc.nested_revs.len() {
+        let nested = pair_raw_revs([clone_raw_rev(doc.nested_revs[i])])
+        changes.push(pair_copy(nested[0]))
+    }
+    changes
 }
 
 /// Pair adjacent `<w:del>` + `<w:ins>` (same paragraph, same author, no intervening text/barriers).
@@ -957,7 +993,7 @@ fn pair_raw_revs(raw_revs: Vec<RawRev>) -> Vec<PairedChange> {
 /// List all top-level `<w:body>/<w:p>` Track Changes in `xml_bytes`, pairing adjacent `<w:del>` + `<w:ins>`.
 pub fn list_changes(xml_bytes: [u8]) -> Vec<TrackedChangeInfo> fails { RevisionError } {
     let doc = parse_revisions_doc(xml_bytes)?
-    let paired = pair_raw_revs(doc.raw_revs)
+    let paired = pair_document_revs(doc)
     let out: Vec<TrackedChangeInfo> = []
     for i in 0..paired.len() {
         out.push(paired[i].info.clone())
@@ -1143,7 +1179,7 @@ pub fn update_change(
             "refusing to edit: ${std.text.join(doc.ns_errors, "; ")}",
         )
     }
-    let paired = pair_raw_revs(doc.raw_revs)
+    let paired = pair_document_revs(doc)
 
     // First look for an exact change_id match; otherwise allow unambiguous del_id or ins_id match.
     let target_idx: Option<u64> = .None
@@ -1344,130 +1380,136 @@ fn pending_content_matches(pc: TrackedChangeInfo, cc: TrackedChangeInfo, filter_
     cc.after == pc.after
 }
 
-/// Find and consume an unconsumed open change in `cur_changes` matching `pc` under `id_tier`:
-/// - `0`: matching `(author, kind, before, after)` AND exact `del_id`/`ins_id`
-/// - `1`: matching `(author, kind, before, after)` AND matching non-empty `del_id` or `ins_id`
-/// - `2`: matching `(author, kind, before, after)` regardless of ID (handles renumbered IDs)
-fn find_pending_match(
-    pc: TrackedChangeInfo,
-    cur_changes: Vec<PairedChange>,
-    consumed: Vec<bool>,
-    filter_author: str,
-    id_tier: u64,
-) -> Option<u64> {
-    for i in 0..cur_changes.len() {
-        if consumed[i] {
-            continue
-        }
-        let cc = cur_changes[i].info
-        if !pending_content_matches(pc, cc, filter_author) {
-            continue
-        }
-        let id_ok = if id_tier == 0 {
-            cc.del_id == pc.del_id && cc.ins_id == pc.ins_id
-        } else if id_tier == 1 {
-            (!pc.del_id.is_empty() && cc.del_id == pc.del_id) ||
-            (!pc.ins_id.is_empty() && cc.ins_id == pc.ins_id)
-        } else {
-            true
-        }
-        if id_ok {
-            return .Some(i)
-        }
-    }
-    .None
+fn change_position(change: PairedChange) -> u64 {
+    if change.del_node is .Some(node) { return node.text_offset }
+    if change.ins_node is .Some(node) { return node.text_offset }
+    0
 }
 
-/// Classify a non-pending replace change against one paragraph's visible text.
-fn classify_replace_in_text(text: str, before: str, after: str) -> Option<str> {
-    let has_after = !after.is_empty() && text.contains(after)
-    let has_before = !before.is_empty() && text.contains(before)
-    if has_after && !has_before {
-        return .Some("accepted")
-    }
-    if has_before && !has_after {
-        return .Some("rejected")
-    }
-    if has_after && has_before {
-        if after.contains(before) && !before.contains(after) {
-            return .Some("accepted")
-        }
-        if before.contains(after) && !after.contains(before) {
-            return .Some("rejected")
-        }
-    }
-    .None
-}
-
-/// Determine whether `needle` appears in `target_idx` or neighboring paragraphs (`±3`).
-fn appears_near_paragraph(texts: Vec<str>, target_idx: u64, needle: str) -> bool {
-    if needle.is_empty() || texts.len() == 0 {
-        return false
-    }
-    if target_idx < texts.len() && texts[target_idx].contains(needle) {
-        return true
-    }
-    for d in 1..=3 {
-        if target_idx >= d {
-            let lo = target_idx - d
-            if lo < texts.len() && texts[lo].contains(needle) {
-                return true
-            }
-        }
-        let hi = target_idx + d
-        if hi < texts.len() && texts[hi].contains(needle) {
-            return true
-        }
-    }
+fn has_protected_context(change: PairedChange) -> bool {
+    if change.del_node is .Some(node) && node.in_protected_span { return true }
+    if change.ins_node is .Some(node) && node.in_protected_span { return true }
     false
 }
 
-/// Classify one non-pending change by inspecting the target paragraph and neighbors (`±3`).
-fn classify_disposition(pc: TrackedChangeInfo, cur_texts: Vec<str>) -> str {
-    if pc.after.is_empty() {
-        // Pure deletion: accepted if `before` is absent, rejected if still present.
-        return if appears_near_paragraph(cur_texts, pc.paragraph_index, pc.before) {
-            "rejected"
-        } else {
-            "accepted"
-        }
-    }
-    if pc.before.is_empty() {
-        // Pure insertion: accepted if `after` is present, else rejected.
-        return if appears_near_paragraph(cur_texts, pc.paragraph_index, pc.after) {
-            "accepted"
-        } else {
-            "rejected"
-        }
-    }
+fn same_edit_location(
+    previous: PairedChange,
+    current: PairedChange,
+    prev_texts: Vec<str>,
+    cur_texts: Vec<str>,
+) -> bool {
+    let pi = previous.info.paragraph_index
+    let ci = current.info.paragraph_index
+    (prev_texts.len() != cur_texts.len() || pi == ci) &&
+        change_position(previous) == change_position(current) &&
+        prev_texts[pi] == cur_texts[ci]
+}
 
-    // Replace: check corresponding paragraph first, then neighboring paragraphs for shifts.
-    if pc.paragraph_index < cur_texts.len() {
-        if classify_replace_in_text(cur_texts[pc.paragraph_index], pc.before, pc.after) is .Some(s) {
-            return s
+fn matching_ids(previous: TrackedChangeInfo, current: TrackedChangeInfo) -> bool {
+    (!previous.del_id.is_empty() && previous.del_id == current.del_id) ||
+        (!previous.ins_id.is_empty() && previous.ins_id == current.ins_id)
+}
+
+/// Advance all viable alignments by a fixed fragment or one of a revision's alternatives.
+/// Deduplicating offsets bounds the search by the length of the reviewed paragraph.
+fn advance_alignment(text: str, offsets: Vec<u64>, fragment: str, mut next: Vec<u64>) {
+    for offset in offsets {
+        let remaining = text[offset..text.len()]
+        let part = if offset == 0 { fragment.trim_start() } else { fragment }
+        let end: Option<u64> = if remaining.starts_with(part) {
+            .Some(offset + part.len())
+        } else if remaining == part.trim_end() {
+            .Some(text.len())
+        } else {
+            .None
+        }
+        if end is .Some(pos) && !next.contains(pos) {
+            next.push(pos)
         }
     }
-    for d in 1..=3 {
-        if pc.paragraph_index >= d {
-            let lo = pc.paragraph_index - d
-            if lo < cur_texts.len() {
-                if classify_replace_in_text(cur_texts[lo], pc.before, pc.after) is .Some(s) {
-                    return s
-                }
+}
+
+fn paragraph_matches(
+    context: str,
+    reviewed: str,
+    changes: Vec<PairedChange>,
+    open: Vec<str>,
+    indices: Vec<u64>,
+    target: u64,
+    accept_target: bool,
+) -> bool {
+    let text = reviewed.trim()
+    let offsets: Vec<u64> = [0]
+    let start: u64 = 0
+    for i in indices {
+        let position = change_position(changes[i])
+        if position < start { return false }
+        let fixed: Vec<u64> = []
+        advance_alignment(text, offsets, context[start..position], mut fixed)
+        let next: Vec<u64> = []
+        let info = changes[i].info
+        if open[i] != "" {
+            next.append_cloned(fixed)
+        } else {
+            if i != target || accept_target {
+                advance_alignment(text, fixed, info.after, mut next)
+            }
+            if i != target || !accept_target {
+                advance_alignment(text, fixed, info.before, mut next)
             }
         }
-        let hi = pc.paragraph_index + d
-        if hi < cur_texts.len() {
-            if classify_replace_in_text(cur_texts[hi], pc.before, pc.after) is .Some(s) {
-                return s
-            }
+        if next.len() == 0 { return false }
+        offsets = next
+        start = position
+    }
+    let final_offsets: Vec<u64> = []
+    advance_alignment(text, offsets, context[start..context.len()], mut final_offsets)
+    final_offsets.contains(text.len())
+}
+
+fn classify_disposition(
+    target: u64,
+    changes: Vec<PairedChange>,
+    open: Vec<str>,
+    groups: Vec<Vec<u64>>,
+    previous: Vec<str>,
+    current: Vec<str>,
+) -> str {
+    if has_protected_context(changes[target]) { return "unknown" }
+    let index = changes[target].info.paragraph_index
+    let indices = groups[index]
+    let same_length = previous.len() == current.len()
+    let first = if same_length { index } else { 0 }
+    let end = if same_length { index + 1 } else { current.len() }
+    let result = "unknown"
+    for i in first..end {
+        // An unchanged copy of another original paragraph is insufficient evidence of a shift.
+        if !same_length {
+            let duplicate = for pi in 0..previous.len() {
+                if pi != index && previous[pi].trim() == current[i].trim() { break true }
+            } else { false }
+            if duplicate { continue }
+        }
+        let accepted = paragraph_matches(previous[index], current[i], changes, open, indices, target, true)
+        let rejected = paragraph_matches(previous[index], current[i], changes, open, indices, target, false)
+        if accepted || rejected {
+            if (accepted && rejected) || result != "unknown" { return "unknown" }
+            result = if accepted { "accepted" } else { "rejected" }
         }
     }
-    "modified"
+    result
+}
+
+fn pair_copy(change: PairedChange) -> PairedChange {
+    PairedChange {
+        info: change.info.clone(),
+        del_node: match change.del_node { .Some(node) => .Some(clone_raw_rev(node)), .None => .None },
+        ins_node: match change.ins_node { .Some(node) => .Some(clone_raw_rev(node)), .None => .None },
+    }
 }
 
 /// Compare previous tracked changes by `agent_author` (or all authors if empty) against `cur_xml`
-/// to classify each as `"pending"`, `"accepted"`, `"rejected"`, or `"modified"`.
+/// to classify each as `"pending"`, `"accepted"`, `"rejected"`, `"modified"`, or `"unknown"`.
 pub fn compare_change_dispositions(
     prev_xml: [u8],
     cur_xml: [u8],
@@ -1475,81 +1517,62 @@ pub fn compare_change_dispositions(
 ) -> Vec<ChangeDisposition> fails { RevisionError } {
     let prev_doc = parse_revisions_doc(prev_xml)?
     let cur_doc = parse_revisions_doc(cur_xml)?
-    let prev_changes = pair_raw_revs(prev_doc.raw_revs)
-    let cur_changes = pair_raw_revs(cur_doc.raw_revs)
-
-    let filtered: Vec<TrackedChangeInfo> = []
-    for i in 0..prev_changes.len() {
-        let pc = prev_changes[i].info
-        if !agent_author.is_empty() && pc.author != agent_author {
-            continue
-        }
-        filtered.push(pc.clone())
-    }
+    let prev_changes = pair_document_revs(prev_doc)
+    let cur_changes = pair_document_revs(cur_doc)
 
     let consumed: Vec<bool> = []
-    for _j in 0..cur_changes.len() {
-        consumed.push(false)
-    }
-    let is_pending: Vec<bool> = []
-    for _i in 0..filtered.len() {
-        is_pending.push(false)
-    }
-
-    let is_modified_open: Vec<bool> = []
-    for _i in 0..filtered.len() {
-        is_modified_open.push(false)
+    for _j in 0..cur_changes.len() { consumed.push(false) }
+    let open: Vec<str> = []
+    let groups: Vec<Vec<u64>> = []
+    for _p in 0..prev_doc.paragraph_texts.len() { groups.push([]) }
+    for i in 0..prev_changes.len() {
+        open.push("")
+        if !has_protected_context(prev_changes[i]) {
+            groups[prev_changes[i].info.paragraph_index].push(i)
+        }
     }
 
-    // Match 1:1 across three priority passes so ID-preserving open edits are never stolen by
-    // accepted duplicate edits with identical content.
+    // IDs survive many edits, but IDs alone cannot distinguish Word's renumbered revisions.
+    // Prefer unchanged content with a compatible location before considering an edited match.
     for tier in 0..3 {
-        for i in 0..filtered.len() {
-            if is_pending[i] {
-                continue
+        for i in 0..prev_changes.len() {
+            if open[i] != "" { continue }
+            let previous = prev_changes[i]
+            let pc = previous.info
+            let candidate: Option<u64> = .None
+            for j in 0..cur_changes.len() {
+                if consumed[j] { continue }
+                let current = cur_changes[j]
+                let cc = current.info
+                if pc.author != cc.author || pc.kind != cc.kind ||
+                    !same_edit_location(previous, current, prev_doc.paragraph_texts, cur_doc.paragraph_texts) { continue }
+                let same_content = pending_content_matches(pc, cc, "")
+                let same_ids = matching_ids(pc, cc)
+                let matches = if tier == 0 { same_ids && same_content }
+                    else if tier == 1 { same_content }
+                    else { same_ids }
+                if !matches { continue }
+                if candidate.is_some() {
+                    candidate = .None
+                    break
+                }
+                candidate = .Some(j)
             }
-            if find_pending_match(filtered[i], cur_changes, consumed, agent_author, tier) is .Some(j) {
+            if candidate is .Some(j) {
                 consumed[j] = true
-                is_pending[i] = true
-            }
-        }
-    }
-
-    // Fourth pass: match still-open changes whose ID, author, and kind match but whose text was edited -> "modified".
-    for i in 0..filtered.len() {
-        if is_pending[i] {
-            continue
-        }
-        let pc = filtered[i]
-        for j in 0..cur_changes.len() {
-            if consumed[j] {
-                continue
-            }
-            let cc = cur_changes[j].info
-            let author_ok = if !agent_author.is_empty() {
-                cc.author == agent_author
-            } else {
-                cc.author == pc.author
-            }
-            let id_match = (!pc.del_id.is_empty() && cc.del_id == pc.del_id) ||
-                           (!pc.ins_id.is_empty() && cc.ins_id == pc.ins_id)
-            if author_ok && cc.kind == pc.kind && id_match {
-                consumed[j] = true
-                is_modified_open[i] = true
-                break
+                open[i] = if tier == 2 { "modified" } else { "pending" }
             }
         }
     }
 
     let out: Vec<ChangeDisposition> = []
-    for i in 0..filtered.len() {
-        let pc = filtered[i]
-        let status = if is_pending[i] {
-            "pending"
-        } else if is_modified_open[i] {
-            "modified"
+    for i in 0..prev_changes.len() {
+        let pc = prev_changes[i].info
+        if !agent_author.is_empty() && pc.author != agent_author { continue }
+        let status = if open[i] != "" {
+            open[i].clone()
         } else {
-            classify_disposition(pc, cur_doc.paragraph_texts)
+            classify_disposition(i, prev_changes, open, groups, prev_doc.paragraph_texts, cur_doc.paragraph_texts)
         }
         out.push(ChangeDisposition {
             change_id: pc.change_id.clone(),
